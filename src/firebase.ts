@@ -60,8 +60,10 @@ export interface FirestoreErrorInfo {
 export function logFirestoreError(
   error: unknown,
   operationType: OperationType,
-  path: string | null
+  path: string | null,
+  step?: string
 ): FirestoreErrorInfo {
+  const code = (error as { code?: string })?.code || 'unknown';
   const errInfo: FirestoreErrorInfo = {
     error: error instanceof Error ? error.message : String(error),
     operationType,
@@ -72,8 +74,28 @@ export function logFirestoreError(
       emailVerified: auth?.currentUser?.emailVerified,
     },
   };
-  console.error('Firestore Error:', JSON.stringify(errInfo));
+  console.error(
+    `[IdeaCard Firestore Error]${step ? ` langkah="${step}"` : ''} path="${path}" code="${code}"`,
+    errInfo,
+    error
+  );
   return errInfo;
+}
+
+export function formatFirestoreStepError(
+  step: string,
+  path: string,
+  err: unknown,
+  fallback = 'Terjadi kesalahan pada operasi Firestore.'
+): string {
+  const code = (err as { code?: string })?.code || 'unknown';
+  const op =
+    step.startsWith('tulis') || step.startsWith('hapus')
+      ? OperationType.WRITE
+      : OperationType.GET;
+  logFirestoreError(err, op, path, step);
+  const friendly = translateFirebaseError(err, fallback);
+  return `${friendly} [Langkah: ${step} | Path: ${path} | error.code: ${code}]`;
 }
 
 export function translateFirebaseError(err: unknown, fallback = 'Terjadi kesalahan. Silakan coba lagi.'): string {
@@ -102,7 +124,7 @@ export function translateFirebaseError(err: unknown, fallback = 'Terjadi kesalah
     case 'auth/network-request-failed':
       return 'Koneksi internet terganggu. Periksa jaringanmu dan coba lagi.';
     case 'permission-denied':
-      return 'Akses ditolak oleh aturan keamanan Firestore. Pastikan kamu terdaftar di ruang ini.';
+      return 'Akses ditolak oleh aturan keamanan Firestore.';
     case 'unavailable':
       return 'Layanan Firestore sedang tidak terjangkau. Periksa koneksi internetmu.';
     case 'not-found':

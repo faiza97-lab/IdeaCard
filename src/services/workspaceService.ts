@@ -13,6 +13,7 @@ import {
 import {
   OperationType,
   db,
+  formatFirestoreStepError,
   generateId,
   logFirestoreError,
   translateFirebaseError,
@@ -283,68 +284,126 @@ function hydrateWorkspaceFromParts(
   };
 }
 
-export async function fetchWorkspaceFull(workspaceId: string): Promise<Workspace | null> {
-  if (!db) return null;
+async function fetchWorkspaceFullWithDiagnostics(
+  workspaceId: string
+): Promise<{ workspace: Workspace } | { notFound: true } | { error: string }> {
+  if (!db) {
+    return { error: 'Firebase belum dikonfigurasi.' };
+  }
+
+  let wsSnap;
+  const wsPath = `workspaces/${workspaceId}`;
   try {
-    const wsSnap = await getDoc(doc(db, 'workspaces', workspaceId));
-    if (!wsSnap.exists()) return null;
+    wsSnap = await getDoc(doc(db, 'workspaces', workspaceId));
+  } catch (err) {
+    return {
+      error: formatFirestoreStepError('baca workspace', wsPath, err, 'Gagal membaca data ruang.'),
+    };
+  }
 
-    const [membersSnap, divSnap, catSnap] = await Promise.all([
-      getDocs(collection(db, 'workspaces', workspaceId, 'members')),
-      getDocs(collection(db, 'workspaces', workspaceId, 'divisions')),
-      getDocs(collection(db, 'workspaces', workspaceId, 'categories')),
-    ]);
+  if (!wsSnap.exists()) {
+    return { notFound: true };
+  }
 
-    const members: WorkspaceMember[] = membersSnap.docs.map((d) => {
-      const m = d.data();
+  let membersSnap;
+  const membersPath = `workspaces/${workspaceId}/members`;
+  try {
+    membersSnap = await getDocs(collection(db, 'workspaces', workspaceId, 'members'));
+  } catch (err) {
+    return {
+      error: formatFirestoreStepError(
+        'baca workspace',
+        membersPath,
+        err,
+        'Gagal membaca daftar anggota ruang.'
+      ),
+    };
+  }
+
+  let divSnap;
+  const divisionsPath = `workspaces/${workspaceId}/divisions`;
+  try {
+    divSnap = await getDocs(collection(db, 'workspaces', workspaceId, 'divisions'));
+  } catch (err) {
+    return {
+      error: formatFirestoreStepError(
+        'baca workspace',
+        divisionsPath,
+        err,
+        'Gagal membaca daftar bidang ruang.'
+      ),
+    };
+  }
+
+  let catSnap;
+  const categoriesPath = `workspaces/${workspaceId}/categories`;
+  try {
+    catSnap = await getDocs(collection(db, 'workspaces', workspaceId, 'categories'));
+  } catch (err) {
+    return {
+      error: formatFirestoreStepError(
+        'baca workspace',
+        categoriesPath,
+        err,
+        'Gagal membaca daftar kategori ruang.'
+      ),
+    };
+  }
+
+  const members: WorkspaceMember[] = membersSnap.docs.map((d) => {
+    const m = d.data();
+    return {
+      userId: d.id,
+      username: String(m.username || String(m.email || '').split('@')[0] || d.id.slice(0, 6)),
+      displayName: String(m.displayName || 'Anggota'),
+      email: m.email ? String(m.email) : undefined,
+      photoURL: m.photoURL ? String(m.photoURL) : undefined,
+      role: (m.role || 'anggota') as WorkspaceRole,
+      bidangId: m.bidangId ? String(m.bidangId) : undefined,
+      joinedAt: String(m.joinedAt || new Date().toISOString()),
+    };
+  });
+
+  const divisions: Bidang[] = divSnap.docs
+    .map((d) => {
+      const b = d.data();
       return {
-        userId: d.id,
-        username: String(m.username || String(m.email || '').split('@')[0] || d.id.slice(0, 6)),
-        displayName: String(m.displayName || 'Anggota'),
-        email: m.email ? String(m.email) : undefined,
-        photoURL: m.photoURL ? String(m.photoURL) : undefined,
-        role: (m.role || 'anggota') as WorkspaceRole,
-        bidangId: m.bidangId ? String(m.bidangId) : undefined,
-        joinedAt: String(m.joinedAt || new Date().toISOString()),
+        id: d.id,
+        name: String(b.name || 'Bidang'),
+        color: (b.color || 'purple') as BidangColor,
+        icon: String(b.icon || 'Layers'),
+        picName: String(b.picName || 'Koordinator'),
+        picUserId: b.picUserId ? String(b.picUserId) : undefined,
+        description: b.description ? String(b.description) : undefined,
+        order: typeof b.order === 'number' ? b.order : 999,
       };
-    });
+    })
+    .sort((a, b) => a.order - b.order)
+    .map(({ order: _o, ...rest }) => rest);
 
-    const divisions: Bidang[] = divSnap.docs
-      .map((d) => {
-        const b = d.data();
-        return {
-          id: d.id,
-          name: String(b.name || 'Bidang'),
-          color: (b.color || 'purple') as BidangColor,
-          icon: String(b.icon || 'Layers'),
-          picName: String(b.picName || 'Koordinator'),
-          picUserId: b.picUserId ? String(b.picUserId) : undefined,
-          description: b.description ? String(b.description) : undefined,
-          order: typeof b.order === 'number' ? b.order : 999,
-        };
-      })
-      .sort((a, b) => a.order - b.order)
-      .map(({ order: _o, ...rest }) => rest);
+  const categories: string[] = catSnap.docs
+    .map((d) => ({
+      name: String(d.data().name || d.id),
+      order: typeof d.data().order === 'number' ? d.data().order : 999,
+    }))
+    .sort((a, b) => a.order - b.order)
+    .map((c) => c.name);
 
-    const categories: string[] = catSnap.docs
-      .map((d) => ({
-        name: String(d.data().name || d.id),
-        order: typeof d.data().order === 'number' ? d.data().order : 999,
-      }))
-      .sort((a, b) => a.order - b.order)
-      .map((c) => c.name);
-
-    return hydrateWorkspaceFromParts(
+  return {
+    workspace: hydrateWorkspaceFromParts(
       workspaceId,
       wsSnap.data() as Record<string, unknown>,
       members,
       divisions,
       categories
-    );
-  } catch (err) {
-    logFirestoreError(err, OperationType.GET, `workspaces/${workspaceId}`);
-    return null;
-  }
+    ),
+  };
+}
+
+export async function fetchWorkspaceFull(workspaceId: string): Promise<Workspace | null> {
+  const res = await fetchWorkspaceFullWithDiagnostics(workspaceId);
+  if ('workspace' in res) return res.workspace;
+  return null;
 }
 
 export function subscribeUserWorkspaces(
@@ -416,8 +475,14 @@ export function subscribeWorkspace(
       emitIfReady();
     },
     (err) => {
-      logFirestoreError(err, OperationType.GET, `workspaces/${workspaceId}`);
-      onError?.(translateFirebaseError(err, 'Gagal menyinkronkan data ruang.'));
+      onError?.(
+        formatFirestoreStepError(
+          'baca workspace',
+          `workspaces/${workspaceId}`,
+          err,
+          'Gagal menyinkronkan data ruang.'
+        )
+      );
     }
   );
 
@@ -441,7 +506,14 @@ export function subscribeWorkspace(
       emitIfReady();
     },
     (err) => {
-      logFirestoreError(err, OperationType.LIST, `workspaces/${workspaceId}/members`);
+      onError?.(
+        formatFirestoreStepError(
+          'baca workspace',
+          `workspaces/${workspaceId}/members`,
+          err,
+          'Gagal membaca anggota ruang.'
+        )
+      );
     }
   );
 
@@ -467,7 +539,14 @@ export function subscribeWorkspace(
       emitIfReady();
     },
     (err) => {
-      logFirestoreError(err, OperationType.LIST, `workspaces/${workspaceId}/divisions`);
+      onError?.(
+        formatFirestoreStepError(
+          'baca workspace',
+          `workspaces/${workspaceId}/divisions`,
+          err,
+          'Gagal membaca daftar bidang.'
+        )
+      );
     }
   );
 
@@ -484,7 +563,14 @@ export function subscribeWorkspace(
       emitIfReady();
     },
     (err) => {
-      logFirestoreError(err, OperationType.LIST, `workspaces/${workspaceId}/categories`);
+      onError?.(
+        formatFirestoreStepError(
+          'baca workspace',
+          `workspaces/${workspaceId}/categories`,
+          err,
+          'Gagal membaca daftar kategori.'
+        )
+      );
     }
   );
 
@@ -682,26 +768,64 @@ export async function joinWorkspaceByCode(params: {
     return { error: 'Masukkan kode ruang terlebih dahulu.' };
   }
 
+  // Langkah 1: cari joinCodes/{KODE} (single getDoc, bukan query)
+  const joinCodePath = `joinCodes/${cleanCode}`;
+  let codeSnap;
   try {
-    const codeSnap = await getDoc(doc(db, 'joinCodes', cleanCode));
-    if (!codeSnap.exists()) {
-      return { error: 'Kode tidak ditemukan' };
-    }
+    codeSnap = await getDoc(doc(db, 'joinCodes', cleanCode));
+  } catch (err) {
+    return {
+      error: formatFirestoreStepError('cari joinCodes', joinCodePath, err, 'Gagal mencari kode gabung.'),
+    };
+  }
 
-    const codeData = codeSnap.data();
-    const workspaceId = String(codeData.workspaceId || '');
-    if (!workspaceId) {
-      return { error: 'Kode tidak ditemukan' };
-    }
+  if (!codeSnap.exists()) {
+    return { error: 'Kode tidak ditemukan' };
+  }
 
-    const memberRef = doc(db, 'workspaces', workspaceId, 'members', params.user.id);
+  const codeData = codeSnap.data();
+  const workspaceId = String(codeData.workspaceId || '');
+  if (!workspaceId) {
+    return { error: 'Kode tidak ditemukan' };
+  }
+
+  // Langkah 2: cek/buat workspaces/{id}/members/{uid} dengan role "anggota" (jangan pernah update dokumen workspaces)
+  const memberPath = `workspaces/${workspaceId}/members/${params.user.id}`;
+  const memberRef = doc(db, 'workspaces', workspaceId, 'members', params.user.id);
+  const nowIso = new Date().toISOString();
+
+  let memberRole: WorkspaceRole = 'anggota';
+  let joinedAt = nowIso;
+  let alreadyMember = false;
+
+  try {
     const memberSnap = await getDoc(memberRef);
-    const nowIso = new Date().toISOString();
+    if (memberSnap.exists()) {
+      alreadyMember = true;
+      memberRole = (memberSnap.data().role || 'anggota') as WorkspaceRole;
+      joinedAt = String(memberSnap.data().joinedAt || nowIso);
+    }
+  } catch (err) {
+    const code = (err as { code?: string })?.code || '';
+    // Jika aturan lama belum mengizinkan getDoc sebelum menjadi anggota, lanjutkan mencoba create members/{uid}
+    if (code !== 'permission-denied') {
+      return {
+        error: formatFirestoreStepError(
+          'tulis members',
+          memberPath,
+          err,
+          'Gagal memeriksa keanggotaan ruang.'
+        ),
+      };
+    }
+    console.warn(
+      `[IdeaCard Join] getDoc(${memberPath}) ditolak (${code}), mencoba create members/{uid} role="anggota".`,
+      err
+    );
+  }
 
-    let memberRole: WorkspaceRole = 'anggota';
-    let joinedAt = nowIso;
-
-    if (!memberSnap.exists()) {
+  if (!alreadyMember) {
+    try {
       await setDoc(memberRef, {
         role: 'anggota',
         displayName: params.user.displayName || params.user.username,
@@ -710,34 +834,51 @@ export async function joinWorkspaceByCode(params: {
         photoURL: params.user.photoURL || '',
         joinedAt: nowIso,
       });
-    } else {
-      memberRole = (memberSnap.data().role || 'anggota') as WorkspaceRole;
-      joinedAt = String(memberSnap.data().joinedAt || nowIso);
+    } catch (err) {
+      return {
+        error: formatFirestoreStepError(
+          'tulis members',
+          memberPath,
+          err,
+          'Gagal mendaftarkan keanggotaan di ruang.'
+        ),
+      };
     }
+  }
 
-    const ws = await fetchWorkspaceFull(workspaceId);
-    const wsName = ws?.name || String(codeData.name || 'Ruang Kelompok');
-    const wsDesc = ws?.description || String(codeData.description || '');
-    const wsJoinCode = ws?.joinCode || String(codeData.joinCode || cleanCode);
+  // Langkah 3: baca workspaces/{id} setelah members/{uid} ada
+  const wsRes = await fetchWorkspaceFullWithDiagnostics(workspaceId);
+  if ('error' in wsRes) {
+    return { error: wsRes.error };
+  }
+  if ('notFound' in wsRes) {
+    return { error: 'Kode tidak ditemukan (dokumen ruang tidak tersedia).' };
+  }
+  const ws = wsRes.workspace;
 
+  // Langkah 4: tulis users/{uid}/workspaces/{id}
+  const userWsPath = `users/${params.user.id}/workspaces/${workspaceId}`;
+  try {
     await setDoc(doc(db, 'users', params.user.id, 'workspaces', workspaceId), {
       workspaceId,
-      name: wsName,
-      description: wsDesc,
-      joinCode: wsJoinCode,
+      name: ws.name || String(codeData.name || 'Ruang Kelompok'),
+      description: ws.description || String(codeData.description || ''),
+      joinCode: ws.joinCode || String(codeData.joinCode || cleanCode),
       role: memberRole,
       joinedAt,
     });
-
-    if (!ws) {
-      return { error: 'Ruang tidak ditemukan atau gagal memuat detail ruang.' };
-    }
-
-    return { workspace: ws };
   } catch (err) {
-    logFirestoreError(err, OperationType.WRITE, `joinCodes/${cleanCode}`);
-    return { error: translateFirebaseError(err, 'Gagal bergabung ke ruang.') };
+    return {
+      error: formatFirestoreStepError(
+        'tulis users/workspaces',
+        userWsPath,
+        err,
+        'Gagal menyimpan daftar ruang ke profil Anda.'
+      ),
+    };
   }
+
+  return { workspace: ws };
 }
 
 export async function updateWorkspaceJoinCode(

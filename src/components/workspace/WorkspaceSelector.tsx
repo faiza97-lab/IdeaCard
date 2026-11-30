@@ -519,7 +519,7 @@ export function WorkspaceSelector({
               {workspacesError && (
                 <div className="flex items-start gap-2 rounded-2xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs text-rose-800 dark:border-rose-900/50 dark:bg-rose-950/40 dark:text-rose-200">
                   <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" />
-                  <span>{workspacesError}</span>
+                  <span className="break-words min-w-0">{workspacesError}</span>
                 </div>
               )}
 
@@ -647,7 +647,7 @@ export function WorkspaceSelector({
                 {joinError && (
                   <div className="flex items-start gap-2 rounded-xl bg-rose-50 p-3 text-xs text-rose-700 dark:bg-rose-950/40 dark:text-rose-200">
                     <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" />
-                    <span>{joinError}</span>
+                    <span className="break-words min-w-0">{joinError}</span>
                   </div>
                 )}
                 <button

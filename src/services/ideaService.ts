@@ -15,6 +15,7 @@ import {
 import {
   OperationType,
   db,
+  formatFirestoreStepError,
   generateId,
   logFirestoreError,
   translateFirebaseError,
@@ -160,7 +161,14 @@ export function subscribeWorkspaceIdeas(
           emitOnlyList();
         },
         (err) => {
-          logFirestoreError(err, OperationType.LIST, `workspaces/${workspaceId}/ideas/${ideaId}/developments`);
+          onError?.(
+            formatFirestoreStepError(
+              'baca ide',
+              `workspaces/${workspaceId}/ideas/${ideaId}/developments`,
+              err,
+              'Gagal membaca tambahan ide.'
+            )
+          );
         }
       );
 
@@ -177,7 +185,14 @@ export function subscribeWorkspaceIdeas(
             emitOnlyList();
           },
           (err) => {
-            logFirestoreError(err, OperationType.LIST, `workspaces/${workspaceId}/ideas/${ideaId}/comments`);
+            onError?.(
+              formatFirestoreStepError(
+                'baca ide',
+                `workspaces/${workspaceId}/ideas/${ideaId}/comments`,
+                err,
+                'Gagal membaca komentar ide.'
+              )
+            );
           }
         );
       } else {
@@ -199,6 +214,16 @@ export function subscribeWorkspaceIdeas(
             cmtApproved.clear();
             snap.docs.forEach((d) => cmtApproved.set(d.id, mapCommentDoc(d.id, ideaId, d.data())));
             mergeCmt();
+          },
+          (err) => {
+            onError?.(
+              formatFirestoreStepError(
+                'baca ide',
+                `workspaces/${workspaceId}/ideas/${ideaId}/comments`,
+                err,
+                'Gagal membaca komentar ide publik.'
+              )
+            );
           }
         );
         const u2 = onSnapshot(
@@ -207,6 +232,16 @@ export function subscribeWorkspaceIdeas(
             cmtMine.clear();
             snap.docs.forEach((d) => cmtMine.set(d.id, mapCommentDoc(d.id, ideaId, d.data())));
             mergeCmt();
+          },
+          (err) => {
+            onError?.(
+              formatFirestoreStepError(
+                'baca ide',
+                `workspaces/${workspaceId}/ideas/${ideaId}/comments`,
+                err,
+                'Gagal membaca komentar milik sendiri.'
+              )
+            );
           }
         );
         unsubCmt = () => {
@@ -296,8 +331,14 @@ export function subscribeWorkspaceIdeas(
         emit();
       },
       (err) => {
-        logFirestoreError(err, OperationType.LIST, `workspaces/${workspaceId}/ideas`);
-        onError?.(translateFirebaseError(err, 'Gagal memuat daftar ide.'));
+        onError?.(
+          formatFirestoreStepError(
+            'baca ide',
+            `workspaces/${workspaceId}/ideas`,
+            err,
+            'Gagal memuat daftar ide.'
+          )
+        );
       }
     );
     unsubs.push(unsubAll);
@@ -312,8 +353,14 @@ export function subscribeWorkspaceIdeas(
         emit();
       },
       (err) => {
-        logFirestoreError(err, OperationType.LIST, `workspaces/${workspaceId}/ideas`);
-        onError?.(translateFirebaseError(err, 'Gagal memuat daftar ide publik.'));
+        onError?.(
+          formatFirestoreStepError(
+            'baca ide',
+            `workspaces/${workspaceId}/ideas`,
+            err,
+            'Gagal memuat daftar ide publik.'
+          )
+        );
       }
     );
     const unsubMine = onSnapshot(
@@ -326,7 +373,14 @@ export function subscribeWorkspaceIdeas(
         emit();
       },
       (err) => {
-        logFirestoreError(err, OperationType.LIST, `workspaces/${workspaceId}/ideas`);
+        onError?.(
+          formatFirestoreStepError(
+            'baca ide',
+            `workspaces/${workspaceId}/ideas`,
+            err,
+            'Gagal memuat daftar ide pribadi.'
+          )
+        );
       }
     );
     unsubs.push(unsubApproved, unsubMine);
