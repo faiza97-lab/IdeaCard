@@ -95,7 +95,8 @@ export function removeStorage(key: string): void {
 function mergeArrayById<T extends Record<string, unknown>>(
   serverArr: T[],
   localArr: T[],
-  idField = 'id'
+  idField = 'id',
+  mergeMembers = false
 ): { merged: T[]; localHadExtras: boolean } {
   const map = new Map<string, T>();
   serverArr.forEach((item) => {
@@ -105,12 +106,43 @@ function mergeArrayById<T extends Record<string, unknown>>(
   let localHadExtras = false;
   localArr.forEach((item) => {
     const k = String(item[idField] ?? '');
-    if (k && !map.has(k)) {
+    if (!k) return;
+    if (!map.has(k)) {
       map.set(k, item);
       localHadExtras = true;
+    } else if (mergeMembers) {
+      const srv = map.get(k)!;
+      const srvMembers = Array.isArray(srv.members)
+        ? (srv.members as Array<Record<string, unknown>>)
+        : [];
+      const locMembers = Array.isArray(item.members)
+        ? (item.members as Array<Record<string, unknown>>)
+        : [];
+      const srvMemberIds = new Set(srvMembers.map((m) => String(m.userId ?? '')));
+      const extraMembers = locMembers.filter((m) => {
+        const uid = String(m.userId ?? '');
+        return uid && !srvMemberIds.has(uid);
+      });
+      if (extraMembers.length > 0) {
+        map.set(k, { ...srv, members: [...srvMembers, ...extraMembers] });
+        localHadExtras = true;
+      }
     }
   });
   return { merged: Array.from(map.values()), localHadExtras };
+}
+
+export async function syncKeyToServer<T>(key: string, value: T): Promise<void> {
+  if (typeof fetch === 'undefined' || !SHARED_SYNC_KEYS.has(key)) return;
+  try {
+    await fetch(`/api/state/${encodeURIComponent(key)}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ value }),
+    });
+  } catch {
+    // Abaikan jika server sedang offline
+  }
 }
 
 export async function hydrateFromServer(): Promise<void> {
@@ -131,11 +163,7 @@ export async function hydrateFromServer(): Promise<void> {
           Array.from(SHARED_SYNC_KEYS).map((key) => {
             const val = readStorage<unknown>(key, null);
             if (val === null) return Promise.resolve();
-            return fetch(`/api/state/${encodeURIComponent(key)}`, {
-              method: 'PUT',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ value: val }),
-            }).catch(() => undefined);
+            return syncKeyToServer(key, val);
           })
         );
       }
@@ -143,9 +171,16 @@ export async function hydrateFromServer(): Promise<void> {
     }
 
     // Gabungkan data server & data lokal yang belum sempat tersinkronisasi
+    const pendingSyncs: Promise<void>[] = [];
     for (const key of SHARED_SYNC_KEYS) {
       const serverVal = serverState[key];
-      if (serverVal === undefined) continue;
+      if (serverVal === undefined) {
+        const localVal = readStorage<unknown>(key, null);
+        if (localVal !== null) {
+          pendingSyncs.push(syncKeyToServer(key, localVal));
+        }
+        continue;
+      }
 
       if (Array.isArray(serverVal)) {
         const localVal = readStorage<Record<string, unknown>[]>(key, []);
@@ -153,12 +188,19 @@ export async function hydrateFromServer(): Promise<void> {
         const { merged, localHadExtras } = mergeArrayById(
           serverVal as Record<string, unknown>[],
           localVal,
-          idField
+          idField,
+          key === STORAGE_KEYS.WORKSPACES
         );
-        writeStorage(key, merged, !localHadExtras);
+        writeStorage(key, merged, true);
+        if (localHadExtras) {
+          pendingSyncs.push(syncKeyToServer(key, merged));
+        }
       } else {
         writeStorage(key, serverVal, true);
       }
+    }
+    if (pendingSyncs.length > 0) {
+      await Promise.all(pendingSyncs);
     }
   } catch {
     // Tetap berjalan normal menggunakan localStorage
@@ -186,6 +228,134 @@ export function normalizeJoinCode(raw: string): string {
 
 export function stripHyphens(code: string): string {
   return code.replace(/[^A-Z0-9]/g, '');
+}
+
+export function encodeInvitePayload(ws: Record<string, unknown>): string {
+  try {
+    const members = Array.isArray(ws.members)
+      ? (ws.members as Array<Record<string, unknown>>)
+      : [];
+    const adminMember = members.find((m) => m.role === 'admin') || members[0];
+    const compact = {
+      id: ws.id,
+      n: ws.name,
+      d: ws.description,
+      c: ws.joinCode,
+      t: ws.templateId,
+      a: ws.accentTheme,
+      p: ws.isPublicLinkEnabled,
+      pr: ws.activePrompt,
+      tm: ws.terms,
+      bd: ws.bidangList,
+      ct: ws.categories,
+      st: ws.statuses,
+      pd: ws.periods,
+      ap: ws.activePeriodId,
+      ca: ws.createdAt,
+      adm: adminMember
+        ? {
+            u: adminMember.userId,
+            un: adminMember.username,
+            dn: adminMember.displayName,
+            ja: adminMember.joinedAt,
+          }
+        : undefined,
+    };
+    const json = JSON.stringify(compact);
+    const bytes = new TextEncoder().encode(json);
+    let bin = '';
+    for (let i = 0; i < bytes.length; i++) {
+      bin += String.fromCharCode(bytes[i]);
+    }
+    return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  } catch {
+    return '';
+  }
+}
+
+export function decodeInvitePayload<T = Record<string, unknown>>(encoded: string): T | null {
+  try {
+    const clean = encoded.trim();
+    if (!clean) return null;
+    const b64 = clean.replace(/-/g, '+').replace(/_/g, '/');
+    const pad = b64.length % 4 === 0 ? '' : '='.repeat(4 - (b64.length % 4));
+    const bin = atob(b64 + pad);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) {
+      bytes[i] = bin.charCodeAt(i);
+    }
+    const json = new TextDecoder().decode(bytes);
+    const c = JSON.parse(json) as Record<string, unknown>;
+    if (!c || typeof c.id !== 'string' || typeof c.n !== 'string' || typeof c.c !== 'string') {
+      return null;
+    }
+    const adm = c.adm as Record<string, unknown> | undefined;
+    const reconstructed: Record<string, unknown> = {
+      id: c.id,
+      name: c.n,
+      description: c.d || '',
+      joinCode: c.c,
+      templateId: c.t || 'kosong',
+      accentTheme: c.a || 'indigo',
+      isPublicLinkEnabled: c.p !== false,
+      activePrompt: c.pr || 'Tulis gagasan, pertanyaan, atau saran terbaikmu untuk kelompok ini.',
+      terms: c.tm || {
+        programSingular: 'Program',
+        programPlural: 'Program',
+        bidangSingular: 'Bidang',
+        memberSingular: 'Anggota',
+        meetingName: 'Diskusi Bersama',
+      },
+      bidangList: Array.isArray(c.bd) ? c.bd : [],
+      categories: Array.isArray(c.ct) ? c.ct : ['Pertanyaan', 'Solusi', 'Pendapat'],
+      statuses: Array.isArray(c.st)
+        ? c.st
+        : ['Baru', 'Dikelompokkan', 'Dibahas', 'Disetujui', 'Dijadikan Program', 'Ditunda', 'Ditolak'],
+      periods: Array.isArray(c.pd) ? c.pd : [],
+      activePeriodId: c.ap || '',
+      members: adm?.u
+        ? [
+            {
+              userId: adm.u,
+              username: adm.un || 'admin',
+              displayName: adm.dn || adm.un || 'Admin Ruang',
+              role: 'admin',
+              joinedAt: adm.ja || new Date().toISOString(),
+            },
+          ]
+        : [],
+      createdAt: c.ca || new Date().toISOString(),
+    };
+    return reconstructed as T;
+  } catch {
+    return null;
+  }
+}
+
+export function extractInviteFromText<T = Record<string, unknown>>(raw: string): {
+  code: string;
+  inviteWorkspace: T | null;
+} {
+  const trimmed = raw.trim();
+  let inviteWorkspace: T | null = null;
+  try {
+    if (trimmed.includes('http://') || trimmed.includes('https://') || trimmed.includes('?')) {
+      const urlCandidate = trimmed.startsWith('http')
+        ? trimmed
+        : `https://example.com/${trimmed.replace(/^\/+/, '')}`;
+      const parsed = new URL(urlCandidate);
+      const uParam = parsed.searchParams.get('u') || parsed.searchParams.get('undangan');
+      if (uParam) {
+        inviteWorkspace = decodeInvitePayload<T>(uParam);
+      }
+    }
+  } catch {
+    // Abaikan jika bukan URL valid
+  }
+  return {
+    code: normalizeJoinCode(trimmed),
+    inviteWorkspace,
+  };
 }
 
 export function generateId(prefix = 'id'): string {

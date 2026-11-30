@@ -79,7 +79,46 @@ async function startServer() {
     res.json(readStore());
   });
 
-  // Simpan satu koleksi berdasarkan key
+  function mergeArrayRecords(
+    existingArr: Array<Record<string, unknown>>,
+    incomingArr: Array<Record<string, unknown>>,
+    idField: string,
+    isWorkspace = false
+  ): Array<Record<string, unknown>> {
+    const map = new Map<string, Record<string, unknown>>();
+    for (const item of existingArr) {
+      const k = String(item?.[idField] ?? '');
+      if (k) map.set(k, item);
+    }
+    for (const item of incomingArr) {
+      const k = String(item?.[idField] ?? '');
+      if (!k) continue;
+      if (isWorkspace && map.has(k)) {
+        const prev = map.get(k)!;
+        const prevMembers = Array.isArray(prev.members)
+          ? (prev.members as Array<Record<string, unknown>>)
+          : [];
+        const nextMembers = Array.isArray(item.members)
+          ? (item.members as Array<Record<string, unknown>>)
+          : [];
+        const memberMap = new Map<string, Record<string, unknown>>();
+        for (const m of prevMembers) {
+          const uid = String(m.userId ?? '');
+          if (uid) memberMap.set(uid, m);
+        }
+        for (const m of nextMembers) {
+          const uid = String(m.userId ?? '');
+          if (uid) memberMap.set(uid, m);
+        }
+        map.set(k, { ...item, members: Array.from(memberMap.values()) });
+      } else {
+        map.set(k, item);
+      }
+    }
+    return Array.from(map.values());
+  }
+
+  // Simpan satu koleksi berdasarkan key dengan penggabungan aman berbasis ID
   app.put('/api/state/:key', (req, res) => {
     const { key } = req.params;
     if (!SHARED_KEYS.has(key)) {
@@ -87,16 +126,52 @@ async function startServer() {
       return;
     }
     const store = readStore();
-    store[key] = req.body?.value;
+    const incomingVal = req.body?.value;
+    const existingVal = store[key];
+
+    if (Array.isArray(incomingVal) && Array.isArray(existingVal) && key !== 'ideacard_notifications_v1') {
+      const idField = key === 'ideacard_anon_vault_v1' ? 'ideaId' : 'id';
+      store[key] = mergeArrayRecords(
+        existingVal as Array<Record<string, unknown>>,
+        incomingVal as Array<Record<string, unknown>>,
+        idField,
+        key === 'ideacard_workspaces_v1'
+      );
+    } else {
+      store[key] = incomingVal;
+    }
+
     writeStore(store);
     res.json({ ok: true });
   });
 
-  // Gabung ruang secara atomik berdasarkan kode ruang
+  // Buat atau perbarui satu ruang secara atomik agar tidak tertimpa tab/pengguna lain
+  app.post('/api/workspaces', (req, res) => {
+    const incoming = req.body?.workspace as Record<string, unknown> | undefined;
+    if (!incoming || !incoming.id || !incoming.joinCode) {
+      res.status(400).json({ error: 'Data ruang tidak lengkap.' });
+      return;
+    }
+
+    const store = readStore();
+    const existingList = Array.isArray(store['ideacard_workspaces_v1'])
+      ? (store['ideacard_workspaces_v1'] as Array<Record<string, unknown>>)
+      : [];
+
+    const merged = mergeArrayRecords(existingList, [incoming], 'id', true);
+    store['ideacard_workspaces_v1'] = merged;
+    writeStore(store);
+
+    const saved = merged.find((w) => w.id === incoming.id) || incoming;
+    res.json({ workspace: saved, workspaces: merged });
+  });
+
+  // Gabung ruang secara atomik berdasarkan kode ruang (atau payload undangan lintas server)
   app.post('/api/workspaces/join', (req, res) => {
-    const { code, user } = req.body as {
+    const { code, user, inviteWorkspace } = req.body as {
       code?: string;
       user?: { id: string; username: string; displayName?: string };
+      inviteWorkspace?: Record<string, unknown> | null;
     };
     if (!code || !user?.id) {
       res.status(400).json({ error: 'Kode ruang dan data pengguna wajib diisi.' });
@@ -115,10 +190,21 @@ async function startServer() {
       ? (store['ideacard_workspaces_v1'] as Array<Record<string, unknown>>)
       : [];
 
-    const idx = workspaces.findIndex((w) => {
+    let idx = workspaces.findIndex((w) => {
       const wsCode = normalizeJoinCode(String(w.joinCode || ''));
       return wsCode === cleanCode || stripHyphens(wsCode) === cleanNoHyphen;
     });
+
+    // Jika ruang belum ada di server ini tetapi datang dari tautan undangan sah, daftarkan ke server
+    if (idx === -1 && inviteWorkspace && inviteWorkspace.id && inviteWorkspace.joinCode) {
+      const invCode = normalizeJoinCode(String(inviteWorkspace.joinCode));
+      if (invCode === cleanCode || stripHyphens(invCode) === cleanNoHyphen) {
+        workspaces.push(inviteWorkspace);
+        idx = workspaces.length - 1;
+        store['ideacard_workspaces_v1'] = workspaces;
+        writeStore(store);
+      }
+    }
 
     if (idx === -1) {
       res.status(404).json({

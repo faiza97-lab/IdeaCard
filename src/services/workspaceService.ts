@@ -14,6 +14,8 @@ import {
 } from '../types/ideacard';
 import {
   STORAGE_KEYS,
+  encodeInvitePayload,
+  extractInviteFromText,
   generateId,
   hydrateFromServer,
   normalizeJoinCode,
@@ -294,21 +296,69 @@ export function createWorkspace(params: {
   return workspace;
 }
 
+export function buildWorkspaceInviteLink(workspace: Workspace): string {
+  const origin = typeof window !== 'undefined' ? window.location.origin : '';
+  const payload = encodeInvitePayload(workspace as unknown as Record<string, unknown>);
+  const base = `${origin}/?ruang=${encodeURIComponent(workspace.joinCode)}`;
+  return payload ? `${base}&u=${encodeURIComponent(payload)}` : base;
+}
+
+export async function createWorkspaceAsync(params: {
+  name: string;
+  description: string;
+  templateId: WorkspaceTemplateId;
+  creator: User;
+  customTerms?: Partial<WorkspaceTerms>;
+  customBidangList?: Omit<Bidang, 'id'>[];
+}): Promise<Workspace> {
+  await hydrateFromServer();
+  const created = createWorkspace(params);
+  try {
+    const res = await fetch('/api/workspaces', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ workspace: created }),
+    });
+    if (res.ok) {
+      const data = (await res.json()) as { workspace?: Workspace; workspaces?: Workspace[] };
+      if (Array.isArray(data.workspaces)) {
+        writeStorage(STORAGE_KEYS.WORKSPACES, data.workspaces, true);
+      }
+      if (data.workspace) return data.workspace;
+    }
+  } catch {
+    // Fallback tetap menggunakan hasil createWorkspace lokal
+  }
+  return created;
+}
+
 export function joinWorkspaceByCode(params: {
   code: string;
   user: User;
+  inviteWorkspace?: Workspace | null;
 }): { workspace: Workspace } | { error: string } {
-  const cleanCode = normalizeJoinCode(params.code);
+  const extracted = extractInviteFromText<Workspace>(params.code);
+  const cleanCode = extracted.code;
   const cleanNoHyphen = stripHyphens(cleanCode);
+  const candidateInvite = params.inviteWorkspace ?? extracted.inviteWorkspace;
+
   if (!cleanNoHyphen) {
     return { error: 'Masukkan kode ruang terlebih dahulu.' };
   }
 
   const workspaces = getWorkspaces();
-  const idx = workspaces.findIndex((w) => {
+  let idx = workspaces.findIndex((w) => {
     const wsCode = normalizeJoinCode(w.joinCode);
     return wsCode === cleanCode || stripHyphens(wsCode) === cleanNoHyphen;
   });
+
+  if (idx === -1 && candidateInvite && candidateInvite.id && candidateInvite.joinCode) {
+    const invCode = normalizeJoinCode(candidateInvite.joinCode);
+    if (invCode === cleanCode || stripHyphens(invCode) === cleanNoHyphen) {
+      workspaces.push(candidateInvite);
+      idx = workspaces.length - 1;
+    }
+  }
 
   if (idx === -1) {
     return { error: 'Kode ruang tidak ditemukan. Periksa kembali kode dari admin ruangmu.' };
@@ -328,16 +378,20 @@ export function joinWorkspaceByCode(params: {
       ...ws,
       members: [...ws.members, newMember],
     };
-    writeStorage(STORAGE_KEYS.WORKSPACES, workspaces);
   }
+  writeStorage(STORAGE_KEYS.WORKSPACES, workspaces);
   return { workspace: workspaces[idx] };
 }
 
 export async function joinWorkspaceByCodeAsync(params: {
   code: string;
   user: User;
+  inviteWorkspace?: Workspace | null;
 }): Promise<{ workspace: Workspace } | { error: string }> {
-  const cleanCode = normalizeJoinCode(params.code);
+  const extracted = extractInviteFromText<Workspace>(params.code);
+  const cleanCode = extracted.code;
+  const candidateInvite = params.inviteWorkspace ?? extracted.inviteWorkspace ?? null;
+
   if (!stripHyphens(cleanCode)) {
     return { error: 'Masukkan kode ruang terlebih dahulu.' };
   }
@@ -357,6 +411,7 @@ export async function joinWorkspaceByCodeAsync(params: {
           username: params.user.username,
           displayName: params.user.displayName,
         },
+        inviteWorkspace: candidateInvite,
       }),
     });
     if (res.ok) {
@@ -368,7 +423,11 @@ export async function joinWorkspaceByCodeAsync(params: {
     }
 
     // Jika server belum memiliki ruang yang hanya ada di lokal tab ini, cek lokal lalu sinkronkan
-    const localResult = joinWorkspaceByCode({ code: cleanCode, user: params.user });
+    const localResult = joinWorkspaceByCode({
+      code: cleanCode,
+      user: params.user,
+      inviteWorkspace: candidateInvite,
+    });
     if (!('error' in localResult)) {
       return localResult;
     }
@@ -380,7 +439,11 @@ export async function joinWorkspaceByCodeAsync(params: {
         'Kode ruang tidak ditemukan. Periksa kembali kode dari admin ruangmu.',
     };
   } catch {
-    return joinWorkspaceByCode({ code: cleanCode, user: params.user });
+    return joinWorkspaceByCode({
+      code: cleanCode,
+      user: params.user,
+      inviteWorkspace: candidateInvite,
+    });
   }
 }
 
@@ -410,12 +473,38 @@ export function updateWorkspaceJoinCode(
   return { workspace: workspaces[idx] };
 }
 
+export async function updateWorkspaceJoinCodeAsync(
+  workspaceId: string,
+  rawNewCode: string
+): Promise<{ workspace: Workspace } | { error: string }> {
+  await hydrateFromServer();
+  const res = updateWorkspaceJoinCode(workspaceId, rawNewCode);
+  if ('error' in res) return res;
+  try {
+    await fetch('/api/workspaces', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ workspace: res.workspace }),
+    });
+  } catch {
+    // Abaikan jika offline
+  }
+  return res;
+}
+
 export function updateWorkspace(updated: Workspace): void {
   const workspaces = getWorkspaces();
   const idx = workspaces.findIndex((w) => w.id === updated.id);
   if (idx !== -1) {
     workspaces[idx] = updated;
     writeStorage(STORAGE_KEYS.WORKSPACES, workspaces);
+    if (typeof fetch !== 'undefined') {
+      fetch('/api/workspaces', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ workspace: updated }),
+      }).catch(() => undefined);
+    }
   }
 }
 

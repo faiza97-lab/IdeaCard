@@ -17,12 +17,13 @@ import {
 import { adminResetMemberPassword } from '../../services/authService';
 import { generateId } from '../../services/storageService';
 import {
+  buildWorkspaceInviteLink,
   createNewPeriod,
   submitBidangProposal,
   switchActivePeriod,
   updateMemberRole,
   updateWorkspace,
-  updateWorkspaceJoinCode,
+  updateWorkspaceJoinCodeAsync,
 } from '../../services/workspaceService';
 import {
   AccentTheme,
@@ -269,10 +270,10 @@ export function WorkspaceSettings({
         <div className="flex flex-col items-end gap-1.5">
           {editingJoinCode && isAdmin ? (
             <form
-              onSubmit={(e) => {
+              onSubmit={async (e) => {
                 e.preventDefault();
                 setJoinCodeError('');
-                const res = updateWorkspaceJoinCode(workspace.id, joinCodeDraft);
+                const res = await updateWorkspaceJoinCodeAsync(workspace.id, joinCodeDraft);
                 if ('error' in res) {
                   setJoinCodeError(res.error);
                   return;
@@ -337,7 +338,7 @@ export function WorkspaceSettings({
                 type="button"
                 title="Salin tautan gabung ruang"
                 onClick={() => {
-                  const link = `${window.location.origin}/?ruang=${encodeURIComponent(workspace.joinCode)}`;
+                  const link = buildWorkspaceInviteLink(workspace);
                   navigator.clipboard?.writeText(link);
                   setCopiedJoinLink(true);
                   setTimeout(() => setCopiedJoinLink(false), 1800);

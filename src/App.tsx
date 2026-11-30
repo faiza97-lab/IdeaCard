@@ -16,10 +16,12 @@ import {
 import { getOverdueReminders } from './services/monevService';
 import {
   STORAGE_KEYS,
+  decodeInvitePayload,
   hydrateFromServer,
   normalizeJoinCode,
   onExternalSync,
   readStorage,
+  stripHyphens,
   writeStorage,
 } from './services/storageService';
 import {
@@ -62,6 +64,7 @@ export default function App() {
   const [writeModalOpen, setWriteModalOpen] = useState(false);
   const [ideaToConvert, setIdeaToConvert] = useState<Idea | null>(null);
   const [pendingJoinCode, setPendingJoinCode] = useState<string>('');
+  const [pendingInviteWorkspace, setPendingInviteWorkspace] = useState<Workspace | null>(null);
   const [refreshTick, setRefreshTick] = useState(0);
 
   // Sync Tailwind dark class on <html>
@@ -75,20 +78,23 @@ export default function App() {
     writeStorage(STORAGE_KEYS.THEME_MODE, darkMode);
   }, [darkMode]);
 
-  // Hydrate server state, seed data, parse ?ruang= link, & restore session on mount
+  // Hydrate server state, seed data, parse ?ruang= & ?u= link, & restore session on mount
   useEffect(() => {
     async function init() {
       const params = new URLSearchParams(window.location.search);
       const rawParam = params.get('ruang') || params.get('gabung') || '';
+      const rawInvite = params.get('u') || params.get('undangan') || '';
       const inviteCode = rawParam ? normalizeJoinCode(rawParam) : '';
-      if (inviteCode && window.history?.replaceState) {
+      const inviteWs = rawInvite ? decodeInvitePayload<Workspace>(rawInvite) : null;
+
+      if ((inviteCode || rawInvite) && window.history?.replaceState) {
         window.history.replaceState({}, '', window.location.pathname);
       }
 
       await hydrateFromServer();
       await ensureSeedData();
       const session = getSession();
-      if (session.isGuest) {
+      if (session.isGuest && !inviteCode) {
         const ws =
           (session.activeWorkspaceId && getWorkspaceById(session.activeWorkspaceId)) ||
           getWorkspaces()[0] ||
@@ -104,7 +110,11 @@ export default function App() {
         if (user) {
           setCurrentUser(user);
           if (inviteCode) {
-            const joinRes = await joinWorkspaceByCodeAsync({ code: inviteCode, user });
+            const joinRes = await joinWorkspaceByCodeAsync({
+              code: inviteCode,
+              user,
+              inviteWorkspace: inviteWs,
+            });
             if (!('error' in joinRes)) {
               const role = getMemberRole(joinRes.workspace, user.id);
               setActiveWorkspace(joinRes.workspace);
@@ -119,6 +129,7 @@ export default function App() {
               return;
             }
             setPendingJoinCode(inviteCode);
+            setPendingInviteWorkspace(inviteWs);
             setScreen('workspace_select');
             setReady(true);
             return;
@@ -136,10 +147,12 @@ export default function App() {
           }
         } else if (inviteCode) {
           setPendingJoinCode(inviteCode);
+          setPendingInviteWorkspace(inviteWs);
           setScreen('auth');
         }
       } else if (inviteCode) {
         setPendingJoinCode(inviteCode);
+        setPendingInviteWorkspace(inviteWs);
         setScreen('auth');
       }
       setReady(true);
@@ -147,15 +160,29 @@ export default function App() {
     init();
   }, []);
 
-  // Sinkronisasi otomatis antar tab saat ada perubahan penyimpanan bersama
+  // Sinkronisasi otomatis antar tab dan saat kembali fokus ke jendela aplikasi
   useEffect(() => {
-    return onExternalSync(() => {
+    const unsub = onExternalSync(() => {
       if (activeWorkspace?.id) {
         const latestWs = getWorkspaceById(activeWorkspace.id);
         if (latestWs) setActiveWorkspace(latestWs);
       }
       setRefreshTick((t) => t + 1);
     });
+    const onFocus = () => {
+      hydrateFromServer().then(() => {
+        if (activeWorkspace?.id) {
+          const latestWs = getWorkspaceById(activeWorkspace.id);
+          if (latestWs) setActiveWorkspace(latestWs);
+        }
+        setRefreshTick((t) => t + 1);
+      });
+    };
+    window.addEventListener('focus', onFocus);
+    return () => {
+      unsub();
+      window.removeEventListener('focus', onFocus);
+    };
   }, [activeWorkspace?.id]);
 
   function triggerRefresh() {
@@ -166,8 +193,19 @@ export default function App() {
     setRefreshTick((t) => t + 1);
   }
 
-  function handleEnterGuest() {
-    const sampleWs = getWorkspaces()[0];
+  async function handleEnterGuest() {
+    await hydrateFromServer();
+    let targetWs: Workspace | undefined;
+    if (pendingJoinCode) {
+      const clean = stripHyphens(normalizeJoinCode(pendingJoinCode));
+      targetWs = getWorkspaces().find(
+        (w) => stripHyphens(normalizeJoinCode(w.joinCode)) === clean
+      );
+      if (!targetWs && pendingInviteWorkspace && pendingInviteWorkspace.isPublicLinkEnabled !== false) {
+        targetWs = pendingInviteWorkspace;
+      }
+    }
+    const sampleWs = targetWs || getWorkspaces()[0];
     if (!sampleWs) return;
     enterGuestMode(sampleWs.id);
     setCurrentUser(null);
@@ -182,9 +220,14 @@ export default function App() {
     setCurrentUser(user);
     setIsGuest(false);
     if (pendingJoinCode) {
-      const joinRes = await joinWorkspaceByCodeAsync({ code: pendingJoinCode, user });
+      const joinRes = await joinWorkspaceByCodeAsync({
+        code: pendingJoinCode,
+        user,
+        inviteWorkspace: pendingInviteWorkspace,
+      });
       if (!('error' in joinRes)) {
         setPendingJoinCode('');
+        setPendingInviteWorkspace(null);
         setActiveWorkspace(joinRes.workspace);
         setSession({
           userId: user.id,
@@ -203,6 +246,7 @@ export default function App() {
 
   function handleSelectWorkspace(ws: Workspace) {
     setPendingJoinCode('');
+    setPendingInviteWorkspace(null);
     setActiveWorkspace(ws);
     setSession({
       userId: currentUser?.id || null,
@@ -218,6 +262,7 @@ export default function App() {
   function handleLogout() {
     clearSession();
     setPendingJoinCode('');
+    setPendingInviteWorkspace(null);
     setCurrentUser(null);
     setIsGuest(false);
     setActiveWorkspace(null);
@@ -260,6 +305,8 @@ export default function App() {
     return (
       <AuthView
         initialMode={authMode}
+        pendingJoinCode={pendingJoinCode}
+        pendingWorkspaceName={pendingInviteWorkspace?.name}
         onBack={() => setScreen('landing')}
         onAuthenticated={handleAuthenticated}
         onEnterGuest={handleEnterGuest}

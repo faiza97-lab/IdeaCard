@@ -2,9 +2,12 @@ import { useEffect, useState } from 'react';
 import {
   AlertCircle,
   ArrowRight,
+  Check,
+  Copy,
   FolderPlus,
   KeyRound,
   Layers,
+  Link2,
   LogOut,
   Moon,
   Plus,
@@ -15,7 +18,8 @@ import {
 import { hydrateFromServer, onExternalSync } from '../../services/storageService';
 import {
   WORKSPACE_TEMPLATES,
-  createWorkspace,
+  buildWorkspaceInviteLink,
+  createWorkspaceAsync,
   getMemberRole,
   getUserWorkspaces,
   joinWorkspaceByCodeAsync,
@@ -46,19 +50,26 @@ export function WorkspaceSelector({
   const [joinCode, setJoinCode] = useState(initialJoinCode);
   const [joinError, setJoinError] = useState('');
   const [joining, setJoining] = useState(false);
+  const [creating, setCreating] = useState(false);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
   const [showCreate, setShowCreate] = useState(false);
 
   useEffect(() => {
     let active = true;
-    hydrateFromServer().then(() => {
-      if (active) setWorkspaces(getUserWorkspaces(user.id));
-    });
+    const sync = () => {
+      hydrateFromServer().then(() => {
+        if (active) setWorkspaces(getUserWorkspaces(user.id));
+      });
+    };
+    sync();
     const unsubscribe = onExternalSync(() => {
       setWorkspaces(getUserWorkspaces(user.id));
     });
+    window.addEventListener('focus', sync);
     return () => {
       active = false;
       unsubscribe();
+      window.removeEventListener('focus', sync);
     };
   }, [user.id]);
 
@@ -127,16 +138,17 @@ export function WorkspaceSelector({
     onSelectWorkspace(res.workspace);
   }
 
-  function handleCreateSubmit(e: React.FormEvent) {
+  async function handleCreateSubmit(e: React.FormEvent) {
     e.preventDefault();
-    if (!wsName.trim()) return;
+    if (!wsName.trim() || creating) return;
+    setCreating(true);
     const cleanedBidang = draftBidangList
       .map((b, i) => ({
         ...b,
         name: b.name.trim() || `${bidangTerm || 'Bidang'} ${i + 1}`,
       }))
       .filter((b) => b.name.length > 0);
-    const created = createWorkspace({
+    const created = await createWorkspaceAsync({
       name: wsName,
       description: wsDesc,
       templateId,
@@ -148,6 +160,7 @@ export function WorkspaceSelector({
       },
       customBidangList: cleanedBidang,
     });
+    setCreating(false);
     setWorkspaces(getUserWorkspaces(user.id));
     onSelectWorkspace(created);
   }
@@ -409,9 +422,10 @@ export function WorkspaceSelector({
               </button>
               <button
                 type="submit"
-                className="inline-flex min-h-[44px] items-center gap-2 rounded-2xl bg-indigo-600 px-6 py-2.5 text-sm font-bold text-white hover:bg-indigo-700 cursor-pointer"
+                disabled={creating}
+                className="inline-flex min-h-[44px] items-center gap-2 rounded-2xl bg-indigo-600 px-6 py-2.5 text-sm font-bold text-white hover:bg-indigo-700 disabled:opacity-60 cursor-pointer"
               >
-                Buat &amp; Masuk Ruang
+                {creating ? 'Menyimpan Ruang...' : 'Buat & Masuk Ruang'}
                 <ArrowRight className="h-4 w-4" />
               </button>
             </div>
@@ -439,32 +453,69 @@ export function WorkspaceSelector({
                 <div className="grid gap-4 sm:grid-cols-2">
                   {workspaces.map((ws) => {
                     const role = getMemberRole(ws, user.id);
+                    const codeCopied = copiedId === `code:${ws.id}`;
+                    const linkCopied = copiedId === `link:${ws.id}`;
                     return (
-                      <button
+                      <div
                         key={ws.id}
-                        type="button"
-                        onClick={() => onSelectWorkspace(ws)}
-                        className="group rounded-3xl border border-slate-200 bg-white p-5 text-left shadow-sm hover:border-indigo-400 hover:shadow-md dark:border-slate-800 dark:bg-slate-900 dark:hover:border-indigo-600 transition-all cursor-pointer"
+                        className="group flex flex-col justify-between rounded-3xl border border-slate-200 bg-white p-5 shadow-sm hover:border-indigo-400 hover:shadow-md dark:border-slate-800 dark:bg-slate-900 dark:hover:border-indigo-600 transition-all"
                       >
-                        <div className="flex items-start justify-between gap-2">
-                          <h3 className="font-display text-lg font-extrabold text-slate-900 group-hover:text-indigo-600 dark:text-white dark:group-hover:text-indigo-400">
-                            {ws.name}
-                          </h3>
-                          <ArrowRight className="h-4 w-4 text-slate-400 group-hover:translate-x-0.5 group-hover:text-indigo-600 transition-transform shrink-0 mt-1" />
+                        <button
+                          type="button"
+                          onClick={() => onSelectWorkspace(ws)}
+                          className="text-left cursor-pointer"
+                        >
+                          <div className="flex items-start justify-between gap-2">
+                            <h3 className="font-display text-lg font-extrabold text-slate-900 group-hover:text-indigo-600 dark:text-white dark:group-hover:text-indigo-400">
+                              {ws.name}
+                            </h3>
+                            <ArrowRight className="h-4 w-4 text-slate-400 group-hover:translate-x-0.5 group-hover:text-indigo-600 transition-transform shrink-0 mt-1" />
+                          </div>
+                          <p className="mt-1.5 line-clamp-2 text-xs leading-relaxed text-slate-600 dark:text-slate-400">
+                            {ws.description}
+                          </p>
+                        </button>
+
+                        <div className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-3 text-xs font-semibold text-slate-500 dark:border-slate-800 dark:text-slate-400">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="text-indigo-600 dark:text-indigo-400">
+                              {role ? getRoleLabel(role) : 'Anggota'}
+                            </span>
+                            <span aria-hidden="true">·</span>
+                            <span className="tabular-nums">{ws.members.length} anggota</span>
+                            <span aria-hidden="true">·</span>
+                            <span className="font-mono text-slate-700 dark:text-slate-200">{ws.joinCode}</span>
+                          </div>
+                          <div className="flex items-center gap-1">
+                            <button
+                              type="button"
+                              title="Salin kode ruang"
+                              onClick={() => {
+                                navigator.clipboard?.writeText(ws.joinCode);
+                                setCopiedId(`code:${ws.id}`);
+                                setTimeout(() => setCopiedId(null), 1800);
+                              }}
+                              className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-bold text-slate-600 hover:bg-slate-100 hover:text-indigo-600 dark:text-slate-300 dark:hover:bg-slate-800 cursor-pointer whitespace-nowrap shrink-0"
+                            >
+                              {codeCopied ? <Check className="h-3 w-3 text-emerald-600" /> : <Copy className="h-3 w-3" />}
+                              {codeCopied ? 'Tersalin' : 'Kode'}
+                            </button>
+                            <button
+                              type="button"
+                              title="Salin tautan undangan publik"
+                              onClick={() => {
+                                navigator.clipboard?.writeText(buildWorkspaceInviteLink(ws));
+                                setCopiedId(`link:${ws.id}`);
+                                setTimeout(() => setCopiedId(null), 1800);
+                              }}
+                              className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-bold text-indigo-600 hover:bg-indigo-50 dark:text-indigo-400 dark:hover:bg-indigo-950/40 cursor-pointer whitespace-nowrap shrink-0"
+                            >
+                              {linkCopied ? <Check className="h-3 w-3 text-emerald-600" /> : <Link2 className="h-3 w-3" />}
+                              {linkCopied ? 'Tautan Tersalin' : 'Tautan'}
+                            </button>
+                          </div>
                         </div>
-                        <p className="mt-1.5 line-clamp-2 text-xs leading-relaxed text-slate-600 dark:text-slate-400">
-                          {ws.description}
-                        </p>
-                        <div className="mt-4 flex flex-wrap items-center gap-2 border-t border-slate-100 pt-3 text-xs font-semibold text-slate-500 dark:border-slate-800 dark:text-slate-400">
-                          <span className="text-indigo-600 dark:text-indigo-400">
-                            {role ? getRoleLabel(role) : 'Anggota'}
-                          </span>
-                          <span aria-hidden="true">·</span>
-                          <span className="tabular-nums">{ws.members.length} anggota</span>
-                          <span aria-hidden="true">·</span>
-                          <span className="font-mono">{ws.joinCode}</span>
-                        </div>
-                      </button>
+                      </div>
                     );
                   })}
                 </div>

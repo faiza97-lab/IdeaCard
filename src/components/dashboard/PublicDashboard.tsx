@@ -24,7 +24,7 @@ import {
 } from 'lucide-react';
 import { getPublicIdeas, toggleVoteIdea } from '../../services/ideaService';
 import { getProgramsByWorkspace } from '../../services/monevService';
-import { updateWorkspace } from '../../services/workspaceService';
+import { buildWorkspaceInviteLink, updateWorkspace } from '../../services/workspaceService';
 import { Idea, User, Workspace, WorkspaceRole } from '../../types/ideacard';
 import {
   BIDANG_COLOR_MAP,
@@ -146,7 +146,7 @@ export function PublicDashboard({
   }
 
   function handleCopyPublicLink() {
-    const url = `${window.location.origin}/?ruang=${workspace.joinCode}`;
+    const url = buildWorkspaceInviteLink(workspace);
     navigator.clipboard?.writeText(url);
     setCopiedLink(true);
     setTimeout(() => setCopiedLink(false), 2000);

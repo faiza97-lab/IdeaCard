@@ -22,6 +22,8 @@ import { User } from '../../types/ideacard';
 
 interface AuthViewProps {
   initialMode: 'login' | 'register';
+  pendingJoinCode?: string;
+  pendingWorkspaceName?: string;
   onBack: () => void;
   onAuthenticated: (user: User) => void;
   onEnterGuest: () => void;
@@ -29,6 +31,8 @@ interface AuthViewProps {
 
 export function AuthView({
   initialMode,
+  pendingJoinCode = '',
+  pendingWorkspaceName = '',
   onBack,
   onAuthenticated,
   onEnterGuest,
@@ -176,7 +180,7 @@ export function AuthView({
             onClick={() => onAuthenticated(createdSession.user)}
             className="mt-5 w-full min-h-[48px] rounded-2xl bg-indigo-600 px-5 py-3 text-sm font-bold text-white hover:bg-indigo-700 disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
           >
-            Lanjutkan ke Pilihan Ruang
+            {pendingJoinCode ? `Lanjutkan & Gabung ke Ruang (${pendingJoinCode})` : 'Lanjutkan ke Pilihan Ruang'}
           </button>
         </div>
       </div>
@@ -207,6 +211,15 @@ export function AuthView({
         <div className="grid gap-8 lg:grid-cols-12 items-start">
           {/* Form Masuk / Daftar / Pemulihan */}
           <div className="lg:col-span-7 rounded-3xl border border-slate-200 bg-white p-6 sm:p-8 shadow-sm dark:border-slate-800 dark:bg-slate-900">
+            {pendingJoinCode && (
+              <div className="mb-5 rounded-2xl border border-indigo-200 bg-indigo-50/80 px-4 py-3 text-xs text-indigo-900 dark:border-indigo-900/60 dark:bg-indigo-950/40 dark:text-indigo-200">
+                Kamu sedang menuju undangan ruang{' '}
+                {pendingWorkspaceName ? <strong>{pendingWorkspaceName} </strong> : null}
+                (<code className="font-mono font-bold">{pendingJoinCode}</code>). Masuk atau buat
+                akun baru agar langsung terhubung ke ruang tersebut.
+              </div>
+            )}
+
             <div className="flex items-center justify-between gap-4">
               <div>
                 <h1 className="font-display text-2xl font-extrabold text-slate-900 dark:text-white">

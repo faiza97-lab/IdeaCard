@@ -49,7 +49,7 @@ export const DEMO_ACCOUNT_PREVIEWS = [
 export async function ensureSeedData(): Promise<void> {
   const alreadySeeded = readStorage<boolean>(STORAGE_KEYS.SEEDED, false);
   const existingWorkspaces = readStorage<Workspace[]>(STORAGE_KEYS.WORKSPACES, []);
-  if (alreadySeeded && existingWorkspaces.length > 0) return;
+  if (alreadySeeded || existingWorkspaces.length > 0) return;
 
   const salt = 'seed_salt_2026';
   const passwordHash = await hashSecret(DEMO_PASSWORD, salt);
