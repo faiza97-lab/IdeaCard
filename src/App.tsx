@@ -1,36 +1,43 @@
-import { useEffect, useState } from 'react';
-import { ensureSeedData } from './data/seedData';
+import { useEffect, useRef, useState } from 'react';
+import { getGuestSampleData } from './data/seedData';
 import {
-  clearSession,
-  enterGuestMode,
-  getSession,
-  getUserById,
-  setSession,
+  isFirebaseConfigured,
+  signOutUser,
+  subscribeToAuthState,
 } from './services/authService';
 import {
-  getAllIdeas,
-  getIdeasByWorkspace,
-  getNotifications,
   markAllNotificationsRead,
+  subscribeUserNotifications,
+  subscribeUserReflections,
+  subscribeWorkspaceIdeas,
+  subscribeWorkspaceReports,
 } from './services/ideaService';
-import { getOverdueReminders } from './services/monevService';
 import {
-  STORAGE_KEYS,
-  decodeInvitePayload,
-  hydrateFromServer,
-  normalizeJoinCode,
-  onExternalSync,
-  readStorage,
-  stripHyphens,
-  writeStorage,
-} from './services/storageService';
+  getOverdueRemindersFromList,
+  subscribeMonthlyNotes,
+  subscribeWorkspacePrograms,
+} from './services/monevService';
+import { readThemePreference, writeThemePreference } from './services/storageService';
 import {
   getMemberRole,
-  getWorkspaceById,
-  getWorkspaces,
-  joinWorkspaceByCodeAsync,
+  joinWorkspaceByCode,
+  normalizeJoinCode,
+  subscribeBidangProposals,
+  subscribeUserWorkspaces,
+  subscribeWorkspace,
 } from './services/workspaceService';
-import { AppNotification, Idea, User, Workspace } from './types/ideacard';
+import {
+  AppNotification,
+  BidangProposal,
+  Idea,
+  MonthlyMonevNote,
+  Program,
+  ReflectionEntry,
+  User,
+  UserWorkspaceSummary,
+  ViolationReport,
+  Workspace,
+} from './types/ideacard';
 import { LandingPage } from './components/auth/LandingPage';
 import { AuthView } from './components/auth/AuthView';
 import { WorkspaceSelector } from './components/workspace/WorkspaceSelector';
@@ -48,26 +55,68 @@ import { WorkspaceSettings } from './components/settings/WorkspaceSettings';
 type AppScreen = 'landing' | 'auth' | 'workspace_select' | 'app';
 
 export default function App() {
-  const [ready, setReady] = useState(false);
-  const [darkMode, setDarkMode] = useState<boolean>(() =>
-    readStorage<boolean>(STORAGE_KEYS.THEME_MODE, false)
-  );
+  const [authReady, setAuthReady] = useState(false);
+  const [darkMode, setDarkMode] = useState<boolean>(() => readThemePreference());
   const [screen, setScreen] = useState<AppScreen>('landing');
   const [authMode, setAuthMode] = useState<'login' | 'register'>('login');
 
   const [currentUser, setCurrentUser] = useState<User | null>(null);
   const [isGuest, setIsGuest] = useState(false);
+
+  const [userWorkspaces, setUserWorkspaces] = useState<UserWorkspaceSummary[]>([]);
+  const [loadingWorkspaces, setLoadingWorkspaces] = useState(false);
+  const [workspacesError, setWorkspacesError] = useState('');
+
+  const [activeWorkspaceId, setActiveWorkspaceId] = useState<string | null>(null);
   const [activeWorkspace, setActiveWorkspace] = useState<Workspace | null>(null);
+  const [loadingWorkspaceData, setLoadingWorkspaceData] = useState(false);
+
+  const [ideas, setIdeas] = useState<Idea[]>([]);
+  const [myIdeaIds, setMyIdeaIds] = useState<Set<string>>(new Set());
+  const [programs, setPrograms] = useState<Program[]>([]);
+  const [monthlyNotes, setMonthlyNotes] = useState<MonthlyMonevNote[]>([]);
+  const [reports, setReports] = useState<ViolationReport[]>([]);
+  const [reflections, setReflections] = useState<ReflectionEntry[]>([]);
+  const [notifications, setNotifications] = useState<AppNotification[]>([]);
+  const [bidangProposals, setBidangProposals] = useState<BidangProposal[]>([]);
+  const [syncError, setSyncError] = useState('');
 
   const [activeTab, setActiveTab] = useState<ActiveTab>('personal');
   const [selectedIdeaId, setSelectedIdeaId] = useState<string | null>(null);
   const [writeModalOpen, setWriteModalOpen] = useState(false);
   const [ideaToConvert, setIdeaToConvert] = useState<Idea | null>(null);
-  const [pendingJoinCode, setPendingJoinCode] = useState<string>('');
-  const [pendingInviteWorkspace, setPendingInviteWorkspace] = useState<Workspace | null>(null);
-  const [refreshTick, setRefreshTick] = useState(0);
+  const [pendingJoinCode, setPendingJoinCode] = useState<string>(() => {
+    if (typeof window === 'undefined') return '';
+    const params = new URLSearchParams(window.location.search);
+    const raw =
+      params.get('kode') || params.get('ruang') || params.get('gabung') || '';
+    return raw ? normalizeJoinCode(raw) : '';
+  });
 
-  // Sync Tailwind dark class on <html>
+  const pendingJoinCodeRef = useRef(pendingJoinCode);
+  pendingJoinCodeRef.current = pendingJoinCode;
+
+  const isGuestRef = useRef(isGuest);
+  isGuestRef.current = isGuest;
+
+  const screenRef = useRef(screen);
+  screenRef.current = screen;
+
+  // Bersihkan query ?kode= dari URL setelah dibaca
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const params = new URLSearchParams(window.location.search);
+    if (params.has('kode') || params.has('ruang') || params.has('gabung')) {
+      if (window.history?.replaceState) {
+        window.history.replaceState({}, '', window.location.pathname);
+      }
+      if (!isGuestRef.current) {
+        setScreen((prev) => (prev === 'landing' ? 'auth' : prev));
+      }
+    }
+  }, []);
+
+  // Sinkronkan kelas dark Tailwind di <html>
   useEffect(() => {
     const root = document.documentElement;
     if (darkMode) {
@@ -75,142 +124,196 @@ export default function App() {
     } else {
       root.classList.remove('dark');
     }
-    writeStorage(STORAGE_KEYS.THEME_MODE, darkMode);
+    writeThemePreference(darkMode);
   }, [darkMode]);
 
-  // Hydrate server state, seed data, parse ?ruang= & ?u= link, & restore session on mount
+  // Pantau status autentikasi Firebase secara real-time (onAuthStateChanged)
   useEffect(() => {
-    async function init() {
-      const params = new URLSearchParams(window.location.search);
-      const rawParam = params.get('ruang') || params.get('gabung') || '';
-      const rawInvite = params.get('u') || params.get('undangan') || '';
-      const inviteCode = rawParam ? normalizeJoinCode(rawParam) : '';
-      const inviteWs = rawInvite ? decodeInvitePayload<Workspace>(rawInvite) : null;
+    if (!isFirebaseConfigured) {
+      setAuthReady(true);
+      return;
+    }
 
-      if ((inviteCode || rawInvite) && window.history?.replaceState) {
-        window.history.replaceState({}, '', window.location.pathname);
-      }
+    const unsub = subscribeToAuthState(
+      async (user) => {
+        setCurrentUser(user);
+        setAuthReady(true);
 
-      await hydrateFromServer();
-      await ensureSeedData();
-      const session = getSession();
-      if (session.isGuest && !inviteCode) {
-        const ws =
-          (session.activeWorkspaceId && getWorkspaceById(session.activeWorkspaceId)) ||
-          getWorkspaces()[0] ||
-          null;
-        if (ws) {
-          setIsGuest(true);
-          setActiveWorkspace(ws);
-          setActiveTab('publik');
-          setScreen('app');
-        }
-      } else if (session.userId) {
-        const user = getUserById(session.userId);
-        if (user) {
-          setCurrentUser(user);
-          if (inviteCode) {
-            const joinRes = await joinWorkspaceByCodeAsync({
-              code: inviteCode,
-              user,
-              inviteWorkspace: inviteWs,
-            });
-            if (!('error' in joinRes)) {
-              const role = getMemberRole(joinRes.workspace, user.id);
-              setActiveWorkspace(joinRes.workspace);
-              setSession({
-                userId: user.id,
-                isGuest: false,
-                activeWorkspaceId: joinRes.workspace.id,
-              });
-              setActiveTab(role === 'pengamat' ? 'publik' : 'personal');
-              setScreen('app');
-              setReady(true);
-              return;
+        if (!user) {
+          if (!isGuestRef.current) {
+            setUserWorkspaces([]);
+            setActiveWorkspaceId(null);
+            setActiveWorkspace(null);
+            setIdeas([]);
+            setMyIdeaIds(new Set());
+            setPrograms([]);
+            setMonthlyNotes([]);
+            setReports([]);
+            setReflections([]);
+            setNotifications([]);
+            setBidangProposals([]);
+            setSelectedIdeaId(null);
+            if (screenRef.current === 'app' || screenRef.current === 'workspace_select') {
+              setScreen('landing');
             }
-            setPendingJoinCode(inviteCode);
-            setPendingInviteWorkspace(inviteWs);
-            setScreen('workspace_select');
-            setReady(true);
+          }
+          return;
+        }
+
+        setIsGuest(false);
+
+        const codeToJoin = pendingJoinCodeRef.current;
+        if (codeToJoin) {
+          setPendingJoinCode('');
+          const joinRes = await joinWorkspaceByCode({ code: codeToJoin, user });
+          if (!('error' in joinRes)) {
+            const role = getMemberRole(joinRes.workspace, user.id);
+            setActiveWorkspace(joinRes.workspace);
+            setActiveWorkspaceId(joinRes.workspace.id);
+            setActiveTab(role === 'pengamat' ? 'publik' : 'personal');
+            setSelectedIdeaId(null);
+            setScreen('app');
             return;
           }
-          if (session.activeWorkspaceId) {
-            const ws = getWorkspaceById(session.activeWorkspaceId);
-            if (ws) {
-              setActiveWorkspace(ws);
-              setScreen('app');
-            } else {
-              setScreen('workspace_select');
-            }
-          } else {
-            setScreen('workspace_select');
-          }
-        } else if (inviteCode) {
-          setPendingJoinCode(inviteCode);
-          setPendingInviteWorkspace(inviteWs);
-          setScreen('auth');
+          setSyncError(joinRes.error);
+          setScreen('workspace_select');
+          return;
         }
-      } else if (inviteCode) {
-        setPendingJoinCode(inviteCode);
-        setPendingInviteWorkspace(inviteWs);
-        setScreen('auth');
+
+        if (screenRef.current === 'landing' || screenRef.current === 'auth') {
+          setScreen('workspace_select');
+        }
+      },
+      (errMsg) => {
+        setSyncError(errMsg);
+        setAuthReady(true);
       }
-      setReady(true);
-    }
-    init();
+    );
+
+    return () => unsub();
   }, []);
 
-  // Sinkronisasi otomatis antar tab dan saat kembali fokus ke jendela aplikasi
+  // Langganan daftar ruang pengguna (users/{uid}/workspaces)
   useEffect(() => {
-    const unsub = onExternalSync(() => {
-      if (activeWorkspace?.id) {
-        const latestWs = getWorkspaceById(activeWorkspace.id);
-        if (latestWs) setActiveWorkspace(latestWs);
+    if (!currentUser || isGuest) {
+      setUserWorkspaces([]);
+      setLoadingWorkspaces(false);
+      return;
+    }
+    setLoadingWorkspaces(true);
+    setWorkspacesError('');
+    const unsub = subscribeUserWorkspaces(
+      currentUser.id,
+      (summaries) => {
+        setUserWorkspaces(summaries);
+        setLoadingWorkspaces(false);
+      },
+      (msg) => {
+        setWorkspacesError(msg);
+        setLoadingWorkspaces(false);
       }
-      setRefreshTick((t) => t + 1);
-    });
-    const onFocus = () => {
-      hydrateFromServer().then(() => {
-        if (activeWorkspace?.id) {
-          const latestWs = getWorkspaceById(activeWorkspace.id);
-          if (latestWs) setActiveWorkspace(latestWs);
+    );
+    return () => unsub();
+  }, [currentUser?.id, isGuest]);
+
+  // Langganan data ruang aktif (workspaces/{id}, members, divisions, categories)
+  useEffect(() => {
+    if (!currentUser || isGuest || !activeWorkspaceId) return;
+    setLoadingWorkspaceData(true);
+    setSyncError('');
+    const unsub = subscribeWorkspace(
+      activeWorkspaceId,
+      (ws) => {
+        setActiveWorkspace(ws);
+        setLoadingWorkspaceData(false);
+        if (!ws) {
+          setSyncError('Ruang tidak ditemukan atau akses keanggotaan telah dicabut.');
         }
-        setRefreshTick((t) => t + 1);
-      });
-    };
-    window.addEventListener('focus', onFocus);
-    return () => {
-      unsub();
-      window.removeEventListener('focus', onFocus);
-    };
-  }, [activeWorkspace?.id]);
-
-  function triggerRefresh() {
-    if (activeWorkspace) {
-      const latestWs = getWorkspaceById(activeWorkspace.id);
-      if (latestWs) setActiveWorkspace(latestWs);
-    }
-    setRefreshTick((t) => t + 1);
-  }
-
-  async function handleEnterGuest() {
-    await hydrateFromServer();
-    let targetWs: Workspace | undefined;
-    if (pendingJoinCode) {
-      const clean = stripHyphens(normalizeJoinCode(pendingJoinCode));
-      targetWs = getWorkspaces().find(
-        (w) => stripHyphens(normalizeJoinCode(w.joinCode)) === clean
-      );
-      if (!targetWs && pendingInviteWorkspace && pendingInviteWorkspace.isPublicLinkEnabled !== false) {
-        targetWs = pendingInviteWorkspace;
+      },
+      (msg) => {
+        setSyncError(msg);
+        setLoadingWorkspaceData(false);
       }
+    );
+    return () => unsub();
+  }, [currentUser?.id, isGuest, activeWorkspaceId]);
+
+  const activeRole = activeWorkspace
+    ? getMemberRole(activeWorkspace, currentUser?.id || null)
+    : null;
+
+  // Langganan real-time ide, program, catatan monev, laporan, refleksi, notifikasi, dan usulan bidang
+  useEffect(() => {
+    if (!currentUser || isGuest || !activeWorkspace?.id || !activeRole) return;
+
+    const wsId = activeWorkspace.id;
+    const isManager = activeRole === 'admin' || activeRole === 'pengelola';
+
+    const unsubIdeas = subscribeWorkspaceIdeas(
+      wsId,
+      currentUser.id,
+      isManager,
+      (list, ownedSet) => {
+        setIdeas(list);
+        setMyIdeaIds(ownedSet);
+      },
+      (msg) => setSyncError(msg)
+    );
+
+    const unsubPrograms = subscribeWorkspacePrograms(
+      wsId,
+      (list) => setPrograms(list),
+      (msg) => setSyncError(msg)
+    );
+
+    const unsubMonthly = subscribeMonthlyNotes(wsId, (notes) => setMonthlyNotes(notes));
+
+    const unsubReports = subscribeWorkspaceReports(wsId, currentUser.id, isManager, (list) =>
+      setReports(list)
+    );
+
+    const unsubReflections = subscribeUserReflections(wsId, currentUser.id, (entries) =>
+      setReflections(entries)
+    );
+
+    const unsubNotifs = subscribeUserNotifications(wsId, currentUser.id, (list) =>
+      setNotifications(list)
+    );
+
+    const unsubBidangProps = isManager
+      ? subscribeBidangProposals(wsId, (props) => setBidangProposals(props))
+      : () => {};
+
+    if (!isManager) {
+      setBidangProposals([]);
     }
-    const sampleWs = targetWs || getWorkspaces()[0];
-    if (!sampleWs) return;
-    enterGuestMode(sampleWs.id);
+
+    return () => {
+      unsubIdeas();
+      unsubPrograms();
+      unsubMonthly();
+      unsubReports();
+      unsubReflections();
+      unsubNotifs();
+      unsubBidangProps();
+    };
+  }, [currentUser?.id, isGuest, activeWorkspace?.id, activeRole]);
+
+  function handleEnterGuest() {
+    const sample = getGuestSampleData();
     setCurrentUser(null);
     setIsGuest(true);
-    setActiveWorkspace(sampleWs);
+    setSyncError('');
+    setActiveWorkspaceId(sample.workspace.id);
+    setActiveWorkspace(sample.workspace);
+    setIdeas(sample.ideas);
+    setMyIdeaIds(new Set());
+    setPrograms(sample.programs);
+    setMonthlyNotes([]);
+    setReports([]);
+    setReflections([]);
+    setNotifications([]);
+    setBidangProposals([]);
     setActiveTab('publik');
     setSelectedIdeaId(null);
     setScreen('app');
@@ -219,54 +322,63 @@ export default function App() {
   async function handleAuthenticated(user: User) {
     setCurrentUser(user);
     setIsGuest(false);
+    setSyncError('');
+
     if (pendingJoinCode) {
-      const joinRes = await joinWorkspaceByCodeAsync({
-        code: pendingJoinCode,
-        user,
-        inviteWorkspace: pendingInviteWorkspace,
-      });
+      const code = pendingJoinCode;
+      setPendingJoinCode('');
+      const joinRes = await joinWorkspaceByCode({ code, user });
       if (!('error' in joinRes)) {
-        setPendingJoinCode('');
-        setPendingInviteWorkspace(null);
-        setActiveWorkspace(joinRes.workspace);
-        setSession({
-          userId: user.id,
-          isGuest: false,
-          activeWorkspaceId: joinRes.workspace.id,
-        });
         const role = getMemberRole(joinRes.workspace, user.id);
+        setActiveWorkspace(joinRes.workspace);
+        setActiveWorkspaceId(joinRes.workspace.id);
         setActiveTab(role === 'pengamat' ? 'publik' : 'personal');
         setSelectedIdeaId(null);
         setScreen('app');
         return;
       }
+      setSyncError(joinRes.error);
     }
+
     setScreen('workspace_select');
   }
 
-  function handleSelectWorkspace(ws: Workspace) {
+  function handleSelectWorkspace(workspaceId: string, preloaded?: Workspace) {
     setPendingJoinCode('');
-    setPendingInviteWorkspace(null);
-    setActiveWorkspace(ws);
-    setSession({
-      userId: currentUser?.id || null,
-      isGuest: false,
-      activeWorkspaceId: ws.id,
-    });
-    const role = getMemberRole(ws, currentUser?.id || null);
-    setActiveTab(role === 'pengamat' ? 'publik' : 'personal');
+    setSyncError('');
     setSelectedIdeaId(null);
+    setIdeas([]);
+    setMyIdeaIds(new Set());
+    setPrograms([]);
+    setMonthlyNotes([]);
+    setReports([]);
+    setReflections([]);
+    setNotifications([]);
+    setBidangProposals([]);
+
+    if (preloaded) {
+      setActiveWorkspace(preloaded);
+      const role = getMemberRole(preloaded, currentUser?.id || null);
+      setActiveTab(role === 'pengamat' ? 'publik' : 'personal');
+    } else {
+      setActiveWorkspace(null);
+      setActiveTab('personal');
+    }
+    setActiveWorkspaceId(workspaceId);
     setScreen('app');
   }
 
-  function handleLogout() {
-    clearSession();
+  async function handleLogout() {
     setPendingJoinCode('');
-    setPendingInviteWorkspace(null);
-    setCurrentUser(null);
+    setSyncError('');
     setIsGuest(false);
+    setActiveWorkspaceId(null);
     setActiveWorkspace(null);
+    setIdeas([]);
+    setPrograms([]);
     setSelectedIdeaId(null);
+    await signOutUser();
+    setCurrentUser(null);
     setScreen('landing');
   }
 
@@ -279,9 +391,10 @@ export default function App() {
     }
   }
 
-  if (!ready) {
+  if (!authReady) {
     return (
-      <div className="min-h-screen flex items-center justify-center bg-slate-50 text-slate-600 dark:bg-slate-950 dark:text-slate-300">
+      <div className="min-h-screen flex flex-col items-center justify-center gap-3 bg-slate-50 text-slate-600 dark:bg-slate-950 dark:text-slate-300">
+        <div className="h-8 w-8 animate-spin rounded-full border-3 border-indigo-600 border-t-transparent" />
         <p className="font-display text-sm font-bold">Menyiapkan ruang IdeaCard...</p>
       </div>
     );
@@ -306,7 +419,6 @@ export default function App() {
       <AuthView
         initialMode={authMode}
         pendingJoinCode={pendingJoinCode}
-        pendingWorkspaceName={pendingInviteWorkspace?.name}
         onBack={() => setScreen('landing')}
         onAuthenticated={handleAuthenticated}
         onEnterGuest={handleEnterGuest}
@@ -318,6 +430,9 @@ export default function App() {
     return (
       <WorkspaceSelector
         user={currentUser}
+        workspaces={userWorkspaces}
+        loadingWorkspaces={loadingWorkspaces}
+        workspacesError={workspacesError || syncError}
         darkMode={darkMode}
         initialJoinCode={pendingJoinCode}
         onToggleDarkMode={() => setDarkMode(!darkMode)}
@@ -327,25 +442,40 @@ export default function App() {
     );
   }
 
-  if (screen === 'app' && activeWorkspace) {
-    const role = getMemberRole(activeWorkspace, currentUser?.id || null);
-    const notifications =
-      currentUser && !isGuest
-        ? getNotifications(activeWorkspace.id, currentUser.id)
-        : [];
-    const overdueCount = getOverdueReminders(activeWorkspace.id).length;
-    const allWsIdeas = getIdeasByWorkspace(activeWorkspace.id);
-    const pendingIdeasCount = allWsIdeas.filter((i) => i.moderationStatus === 'menunggu').length;
-    const pendingCommentsCount = allWsIdeas.reduce(
+  if (screen === 'app') {
+    if (!isGuest && (!activeWorkspace || loadingWorkspaceData)) {
+      return (
+        <div className="min-h-screen flex flex-col items-center justify-center gap-3 bg-slate-50 text-slate-600 dark:bg-slate-950 dark:text-slate-300">
+          <div className="h-8 w-8 animate-spin rounded-full border-3 border-indigo-600 border-t-transparent" />
+          <p className="font-display text-sm font-bold">Memuat data ruang secara real-time...</p>
+          {syncError && (
+            <div className="mt-2 rounded-2xl border border-rose-200 bg-rose-50 px-4 py-2 text-xs font-bold text-rose-700">
+              {syncError}
+            </div>
+          )}
+          <button
+            type="button"
+            onClick={() => setScreen('workspace_select')}
+            className="mt-2 text-xs font-bold text-indigo-600 hover:underline cursor-pointer"
+          >
+            Kembali ke Daftar Ruang
+          </button>
+        </div>
+      );
+    }
+
+    if (!activeWorkspace) return null;
+
+    const role = activeRole;
+    const overdueCount = getOverdueRemindersFromList(programs).length;
+    const pendingIdeasCount = ideas.filter((i) => i.moderationStatus === 'menunggu').length;
+    const pendingCommentsCount = ideas.reduce(
       (acc, i) => acc + i.comments.filter((c) => c.moderationStatus === 'menunggu').length,
       0
     );
     const selectedIdea = selectedIdeaId
-      ? getAllIdeas().find((i) => i.id === selectedIdeaId) || null
+      ? ideas.find((i) => i.id === selectedIdeaId) || null
       : null;
-
-    // Trigger dependency on refreshTick
-    void refreshTick;
 
     return (
       <>
@@ -363,8 +493,9 @@ export default function App() {
           onSwitchWorkspace={() => setScreen('workspace_select')}
           onLogout={handleLogout}
           onExitGuestToAuth={() => {
-            clearSession();
             setIsGuest(false);
+            setActiveWorkspaceId(null);
+            setActiveWorkspace(null);
             setAuthMode('login');
             setScreen('auth');
           }}
@@ -374,13 +505,25 @@ export default function App() {
           overdueCount={overdueCount}
           pendingModerationCount={pendingIdeasCount + pendingCommentsCount}
           onMarkAllRead={() => {
-            if (currentUser) {
-              markAllNotificationsRead(activeWorkspace.id, currentUser.id);
-              triggerRefresh();
+            if (currentUser && activeWorkspace) {
+              markAllNotificationsRead(activeWorkspace.id, currentUser.id).catch(() => {});
             }
           }}
           onOpenNotificationTarget={handleOpenNotification}
         >
+          {syncError && (
+            <div className="mb-4 flex items-center justify-between gap-3 rounded-2xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs font-bold text-rose-700 dark:border-rose-900 dark:bg-rose-950/30 dark:text-rose-300">
+              <span>{syncError}</span>
+              <button
+                type="button"
+                onClick={() => setSyncError('')}
+                className="underline cursor-pointer shrink-0"
+              >
+                Tutup
+              </button>
+            </div>
+          )}
+
           {selectedIdea ? (
             <IdeaDetailView
               idea={selectedIdea}
@@ -389,7 +532,6 @@ export default function App() {
               role={role}
               isGuest={isGuest}
               onBack={() => setSelectedIdeaId(null)}
-              onIdeaUpdated={() => triggerRefresh()}
               onConvertToProgram={(idea) => {
                 setSelectedIdeaId(null);
                 setIdeaToConvert(idea);
@@ -403,6 +545,10 @@ export default function App() {
                   workspace={activeWorkspace}
                   user={currentUser}
                   role={role}
+                  ideas={ideas}
+                  myIdeaIds={myIdeaIds}
+                  programs={programs}
+                  reflections={reflections}
                   onWorkspaceUpdated={(ws) => setActiveWorkspace(ws)}
                   onOpenWriteIdea={() => setWriteModalOpen(true)}
                   onSelectIdea={(idea) => setSelectedIdeaId(idea.id)}
@@ -416,9 +562,10 @@ export default function App() {
                   user={currentUser}
                   role={role}
                   isGuest={isGuest}
+                  ideas={ideas}
+                  programs={programs}
                   onWorkspaceUpdated={(ws) => setActiveWorkspace(ws)}
                   onSelectIdea={(idea) => setSelectedIdeaId(idea.id)}
-                  onRefresh={triggerRefresh}
                 />
               )}
 
@@ -426,8 +573,8 @@ export default function App() {
                 <GroupingBoard
                   workspace={activeWorkspace}
                   role={role}
+                  ideas={ideas}
                   onSelectIdea={(idea) => setSelectedIdeaId(idea.id)}
-                  onRefresh={triggerRefresh}
                 />
               )}
 
@@ -435,10 +582,11 @@ export default function App() {
                 <ProgramManager
                   workspace={activeWorkspace}
                   role={role}
+                  programs={programs}
+                  ideas={ideas}
                   initialProgramToCreateFromIdea={ideaToConvert}
                   onClearInitialIdea={() => setIdeaToConvert(null)}
                   onSelectIdea={(idea) => setSelectedIdeaId(idea.id)}
-                  onRefresh={triggerRefresh}
                 />
               )}
 
@@ -447,6 +595,9 @@ export default function App() {
                   workspace={activeWorkspace}
                   user={currentUser}
                   role={role}
+                  programs={programs}
+                  ideas={ideas}
+                  monthlyNotes={monthlyNotes}
                 />
               )}
 
@@ -455,9 +606,10 @@ export default function App() {
                   workspace={activeWorkspace}
                   user={currentUser}
                   role={role}
+                  ideas={ideas}
+                  reports={reports}
+                  bidangProposals={bidangProposals}
                   onSelectIdea={(idea) => setSelectedIdeaId(idea.id)}
-                  onWorkspaceUpdated={triggerRefresh}
-                  onRefresh={triggerRefresh}
                 />
               )}
 
@@ -467,6 +619,7 @@ export default function App() {
                   user={currentUser}
                   role={role}
                   onWorkspaceUpdated={(ws) => setActiveWorkspace(ws)}
+                  onUserUpdated={(updatedUser) => setCurrentUser(updatedUser)}
                 />
               )}
             </>
@@ -479,7 +632,7 @@ export default function App() {
             user={currentUser}
             role={role}
             onClose={() => setWriteModalOpen(false)}
-            onCreated={() => triggerRefresh()}
+            onCreated={() => {}}
             onWorkspaceUpdated={(ws) => setActiveWorkspace(ws)}
           />
         )}

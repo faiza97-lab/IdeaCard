@@ -1,20 +1,22 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   Archive,
   ArrowDown,
   ArrowUp,
   Check,
   Copy,
+  Database,
   Edit3,
-  KeyRound,
   Link2,
   Plus,
   Save,
   Trash2,
+  UserCheck,
   Users,
   X,
 } from 'lucide-react';
-import { adminResetMemberPassword } from '../../services/authService';
+import { seedWorkspaceSampleData } from '../../data/seedData';
+import { translateFirebaseError, updateUserDisplayName } from '../../services/authService';
 import { generateId } from '../../services/storageService';
 import {
   buildWorkspaceInviteLink,
@@ -23,7 +25,7 @@ import {
   switchActivePeriod,
   updateMemberRole,
   updateWorkspace,
-  updateWorkspaceJoinCodeAsync,
+  updateWorkspaceJoinCode,
 } from '../../services/workspaceService';
 import {
   AccentTheme,
@@ -45,6 +47,7 @@ interface WorkspaceSettingsProps {
   user: User;
   role: WorkspaceRole;
   onWorkspaceUpdated: (ws: Workspace) => void;
+  onUserUpdated?: (user: User) => void;
 }
 
 const COLOR_CYCLE: BidangColor[] = ['mint', 'sky', 'purple', 'orange', 'coral', 'amber'];
@@ -54,6 +57,7 @@ export function WorkspaceSettings({
   user,
   role,
   onWorkspaceUpdated,
+  onUserUpdated,
 }: WorkspaceSettingsProps) {
   const isAdmin = role === 'admin';
   const [name, setName] = useState(workspace.name);
@@ -62,6 +66,19 @@ export function WorkspaceSettings({
   const [accentTheme, setAccentTheme] = useState<AccentTheme>(workspace.accentTheme);
   const [terms, setTerms] = useState(workspace.terms);
   const [savedMsg, setSavedMsg] = useState('');
+  const [settingsError, setSettingsError] = useState('');
+  const [savingGeneral, setSavingGeneral] = useState(false);
+
+  // Profil nama tampilan pengguna
+  const [displayNameDraft, setDisplayNameDraft] = useState(user.displayName || user.username);
+  const [savingProfile, setSavingProfile] = useState(false);
+  const [profileNotice, setProfileNotice] = useState('');
+  const [profileError, setProfileError] = useState('');
+
+  // Data contoh admin
+  const [seedingSample, setSeedingSample] = useState(false);
+  const [seedNotice, setSeedNotice] = useState('');
+  const [seedError, setSeedError] = useState('');
 
   // Bidang management (Tambah, Ubah, Urutkan, Atur Jumlah)
   const [newBidangName, setNewBidangName] = useState('');
@@ -82,20 +99,80 @@ export function WorkspaceSettings({
   const [newPeriodStart, setNewPeriodStart] = useState('2027-01-05');
   const [newPeriodEnd, setNewPeriodEnd] = useState('2027-06-20');
 
-  // Reset password anggota
-  const [resetResult, setResetResult] = useState<{
-    username: string;
-    tempPassword: string;
-  } | null>(null);
   const [copiedJoinCode, setCopiedJoinCode] = useState(false);
   const [copiedJoinLink, setCopiedJoinLink] = useState(false);
   const [editingJoinCode, setEditingJoinCode] = useState(false);
   const [joinCodeDraft, setJoinCodeDraft] = useState(workspace.joinCode);
   const [joinCodeError, setJoinCodeError] = useState('');
+  const [savingJoinCode, setSavingJoinCode] = useState(false);
 
-  function saveGeneralSettings(e: React.FormEvent) {
+  useEffect(() => {
+    setName(workspace.name);
+    setDescription(workspace.description);
+    setActivePrompt(workspace.activePrompt);
+    setAccentTheme(workspace.accentTheme);
+    setTerms(workspace.terms);
+    setJoinCodeDraft(workspace.joinCode);
+  }, [
+    workspace.id,
+    workspace.name,
+    workspace.description,
+    workspace.activePrompt,
+    workspace.accentTheme,
+    workspace.terms,
+    workspace.joinCode,
+  ]);
+
+  useEffect(() => {
+    setDisplayNameDraft(user.displayName || user.username);
+  }, [user.displayName, user.username]);
+
+  async function handleSaveDisplayName(e: React.FormEvent) {
     e.preventDefault();
-    if (!isAdmin) return;
+    if (savingProfile) return;
+    setProfileError('');
+    setProfileNotice('');
+    setSavingProfile(true);
+    try {
+      const res = await updateUserDisplayName(user.id, displayNameDraft);
+      if ('error' in res) {
+        setProfileError(res.error);
+        return;
+      }
+      onUserUpdated?.({ ...user, displayName: res.displayName });
+      setProfileNotice('Nama tampilan berhasil diperbarui!');
+      setTimeout(() => setProfileNotice(''), 2500);
+    } finally {
+      setSavingProfile(false);
+    }
+  }
+
+  async function handleSeedSampleData() {
+    if (!isAdmin || seedingSample) return;
+    setSeedingSample(true);
+    setSeedError('');
+    setSeedNotice('');
+    try {
+      const res = await seedWorkspaceSampleData(workspace, user);
+      if ('error' in res) {
+        setSeedError(res.error);
+        return;
+      }
+      setSeedNotice(
+        `Berhasil menambahkan ${res.ideasAdded} kartu ide, ${res.programsAdded} program, dan catatan monev contoh.`
+      );
+    } catch (err) {
+      setSeedError(translateFirebaseError(err, 'Gagal mengisi data contoh.'));
+    } finally {
+      setSeedingSample(false);
+    }
+  }
+
+  async function saveGeneralSettings(e: React.FormEvent) {
+    e.preventDefault();
+    if (!isAdmin || savingGeneral) return;
+    setSavingGeneral(true);
+    setSettingsError('');
     const updated: Workspace = {
       ...workspace,
       name: name.trim() || workspace.name,
@@ -104,50 +181,61 @@ export function WorkspaceSettings({
       accentTheme,
       terms,
     };
-    updateWorkspace(updated);
-    onWorkspaceUpdated(updated);
-    setSavedMsg('Pengaturan ruang tersimpan!');
-    setTimeout(() => setSavedMsg(''), 2500);
-  }
-
-  function handleAddBidang(e: React.FormEvent) {
-    e.preventDefault();
-    if (!newBidangName.trim()) return;
-
-    if (isAdmin) {
-      const added: Bidang = {
-        id: generateId('bdg'),
-        name: newBidangName.trim(),
-        color: newBidangColor,
-        icon: newBidangIcon,
-        picName: newBidangPic.trim() || 'Koordinator',
-      };
-      const updated = { ...workspace, bidangList: [...workspace.bidangList, added] };
-      updateWorkspace(updated);
+    try {
+      await updateWorkspace(updated, { syncDivisions: false, currentUserUid: user.id });
       onWorkspaceUpdated(updated);
-      setNewBidangName('');
-      setNewBidangPic('');
-    } else {
-      // Anggota inti mengusulkan bidang baru ke admin
-      submitBidangProposal({
-        workspaceId: workspace.id,
-        proposedByUserId: user.id,
-        proposedByName: user.displayName || user.username,
-        name: newBidangName.trim(),
-        color: newBidangColor,
-        icon: newBidangIcon,
-        reason: proposalReason.trim() || 'Diperlukan untuk menampung aspirasi baru.',
-      });
-      setNewBidangName('');
-      setProposalReason('');
-      setProposalSent(true);
-      setTimeout(() => setProposalSent(false), 3000);
+      setSavedMsg('Pengaturan ruang tersimpan!');
+      setTimeout(() => setSavedMsg(''), 2500);
+    } catch (err) {
+      setSettingsError(translateFirebaseError(err, 'Gagal menyimpan pengaturan ruang.'));
+    } finally {
+      setSavingGeneral(false);
     }
   }
 
-  function handleSaveEditedBidang(e: React.FormEvent) {
+  async function handleAddBidang(e: React.FormEvent) {
+    e.preventDefault();
+    if (!newBidangName.trim()) return;
+    setSettingsError('');
+
+    try {
+      if (isAdmin) {
+        const added: Bidang = {
+          id: generateId('bdg'),
+          name: newBidangName.trim(),
+          color: newBidangColor,
+          icon: newBidangIcon,
+          picName: newBidangPic.trim() || 'Koordinator',
+        };
+        const updated = { ...workspace, bidangList: [...workspace.bidangList, added] };
+        await updateWorkspace(updated, { syncDivisions: true, currentUserUid: user.id });
+        onWorkspaceUpdated(updated);
+        setNewBidangName('');
+        setNewBidangPic('');
+      } else {
+        await submitBidangProposal({
+          workspaceId: workspace.id,
+          proposedByUserId: user.id,
+          proposedByName: user.displayName || user.username,
+          name: newBidangName.trim(),
+          color: newBidangColor,
+          icon: newBidangIcon,
+          reason: proposalReason.trim() || 'Diperlukan untuk menampung aspirasi baru.',
+        });
+        setNewBidangName('');
+        setProposalReason('');
+        setProposalSent(true);
+        setTimeout(() => setProposalSent(false), 3000);
+      }
+    } catch (err) {
+      setSettingsError(translateFirebaseError(err, 'Gagal menyimpan perubahan bidang.'));
+    }
+  }
+
+  async function handleSaveEditedBidang(e: React.FormEvent) {
     e.preventDefault();
     if (!isAdmin || !editBidangDraft || !editBidangDraft.name.trim()) return;
+    setSettingsError('');
     const updated: Workspace = {
       ...workspace,
       bidangList: workspace.bidangList.map((b) =>
@@ -160,13 +248,17 @@ export function WorkspaceSettings({
           : b
       ),
     };
-    updateWorkspace(updated);
-    onWorkspaceUpdated(updated);
-    setEditingBidangId(null);
-    setEditBidangDraft(null);
+    try {
+      await updateWorkspace(updated, { syncDivisions: true, currentUserUid: user.id });
+      onWorkspaceUpdated(updated);
+      setEditingBidangId(null);
+      setEditBidangDraft(null);
+    } catch (err) {
+      setSettingsError(translateFirebaseError(err, 'Gagal mengubah bidang.'));
+    }
   }
 
-  function handleMoveBidang(index: number, direction: -1 | 1) {
+  async function handleMoveBidang(index: number, direction: -1 | 1) {
     if (!isAdmin) return;
     const target = index + direction;
     if (target < 0 || target >= workspace.bidangList.length) return;
@@ -174,11 +266,15 @@ export function WorkspaceSettings({
     const [moved] = nextList.splice(index, 1);
     nextList.splice(target, 0, moved);
     const updated = { ...workspace, bidangList: nextList };
-    updateWorkspace(updated);
-    onWorkspaceUpdated(updated);
+    try {
+      await updateWorkspace(updated, { syncDivisions: true, currentUserUid: user.id });
+      onWorkspaceUpdated(updated);
+    } catch (err) {
+      setSettingsError(translateFirebaseError(err, 'Gagal mengubah urutan bidang.'));
+    }
   }
 
-  function handleAdjustBidangCount(targetCount: number) {
+  async function handleAdjustBidangCount(targetCount: number) {
     if (!isAdmin) return;
     const clamped = Math.max(1, Math.min(20, targetCount));
     const current = workspace.bidangList;
@@ -200,21 +296,29 @@ export function WorkspaceSettings({
       }
     }
     const updated = { ...workspace, bidangList: nextList };
-    updateWorkspace(updated);
-    onWorkspaceUpdated(updated);
+    try {
+      await updateWorkspace(updated, { syncDivisions: true, currentUserUid: user.id });
+      onWorkspaceUpdated(updated);
+    } catch (err) {
+      setSettingsError(translateFirebaseError(err, 'Gagal mengatur jumlah bidang.'));
+    }
   }
 
-  function handleRemoveBidang(bidangId: string) {
+  async function handleRemoveBidang(bidangId: string) {
     if (!isAdmin || workspace.bidangList.length <= 1) return;
     const updated = {
       ...workspace,
       bidangList: workspace.bidangList.filter((b) => b.id !== bidangId),
     };
-    updateWorkspace(updated);
-    onWorkspaceUpdated(updated);
+    try {
+      await updateWorkspace(updated, { syncDivisions: true, currentUserUid: user.id });
+      onWorkspaceUpdated(updated);
+    } catch (err) {
+      setSettingsError(translateFirebaseError(err, 'Gagal menghapus bidang.'));
+    }
   }
 
-  function handleAddCategory(e: React.FormEvent) {
+  async function handleAddCategory(e: React.FormEvent) {
     e.preventDefault();
     if (!isAdmin || !newCategory.trim()) return;
     if (workspace.categories.includes(newCategory.trim())) return;
@@ -222,35 +326,51 @@ export function WorkspaceSettings({
       ...workspace,
       categories: [...workspace.categories, newCategory.trim()],
     };
-    updateWorkspace(updated);
-    onWorkspaceUpdated(updated);
-    setNewCategory('');
+    try {
+      await updateWorkspace(updated, {
+        syncDivisions: false,
+        syncCategories: true,
+        currentUserUid: user.id,
+      });
+      onWorkspaceUpdated(updated);
+      setNewCategory('');
+    } catch (err) {
+      setSettingsError(translateFirebaseError(err, 'Gagal menambah kategori ide.'));
+    }
   }
 
-  function handleRemoveCategory(cat: string) {
+  async function handleRemoveCategory(cat: string) {
     if (!isAdmin || workspace.categories.length <= 1) return;
     const updated = {
       ...workspace,
       categories: workspace.categories.filter((c) => c !== cat),
     };
-    updateWorkspace(updated);
-    onWorkspaceUpdated(updated);
-  }
-
-  function handleCreatePeriod(e: React.FormEvent) {
-    e.preventDefault();
-    if (!isAdmin || !newPeriodName.trim()) return;
-    const updated = createNewPeriod(workspace.id, newPeriodName, newPeriodStart, newPeriodEnd);
-    if (updated) {
+    try {
+      await updateWorkspace(updated, {
+        syncDivisions: false,
+        syncCategories: true,
+        currentUserUid: user.id,
+      });
       onWorkspaceUpdated(updated);
-      setNewPeriodName('');
+    } catch (err) {
+      setSettingsError(translateFirebaseError(err, 'Gagal menghapus kategori ide.'));
     }
   }
 
-  async function handleResetMemberPass(memberUserId: string, username: string) {
-    const res = await adminResetMemberPassword(memberUserId);
-    if ('tempPassword' in res) {
-      setResetResult({ username, tempPassword: res.tempPassword });
+  async function handleCreatePeriod(e: React.FormEvent) {
+    e.preventDefault();
+    if (!isAdmin || !newPeriodName.trim()) return;
+    try {
+      const updated = await createNewPeriod(
+        workspace,
+        newPeriodName,
+        newPeriodStart,
+        newPeriodEnd
+      );
+      onWorkspaceUpdated(updated);
+      setNewPeriodName('');
+    } catch (err) {
+      setSettingsError(translateFirebaseError(err, 'Gagal membuat periode baru.'));
     }
   }
 
@@ -272,15 +392,25 @@ export function WorkspaceSettings({
             <form
               onSubmit={async (e) => {
                 e.preventDefault();
+                if (savingJoinCode) return;
                 setJoinCodeError('');
-                const res = await updateWorkspaceJoinCodeAsync(workspace.id, joinCodeDraft);
-                if ('error' in res) {
-                  setJoinCodeError(res.error);
-                  return;
+                setSavingJoinCode(true);
+                try {
+                  const res = await updateWorkspaceJoinCode(
+                    workspace.id,
+                    joinCodeDraft,
+                    user.id
+                  );
+                  if ('error' in res) {
+                    setJoinCodeError(res.error);
+                    return;
+                  }
+                  onWorkspaceUpdated({ ...workspace, joinCode: res.joinCode });
+                  setJoinCodeDraft(res.joinCode);
+                  setEditingJoinCode(false);
+                } finally {
+                  setSavingJoinCode(false);
                 }
-                onWorkspaceUpdated(res.workspace);
-                setJoinCodeDraft(res.workspace.joinCode);
-                setEditingJoinCode(false);
               }}
               className="flex flex-wrap items-center gap-2 rounded-2xl border border-indigo-300 bg-white px-3 py-2 dark:border-indigo-700 dark:bg-slate-900"
             >
@@ -372,6 +502,58 @@ export function WorkspaceSettings({
           )}
         </div>
       </div>
+
+      {settingsError && (
+        <div className="rounded-2xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs font-bold text-rose-700 dark:border-rose-900 dark:bg-rose-950/30 dark:text-rose-300">
+          {settingsError}
+        </div>
+      )}
+
+      {/* Profil Saya (Nama Tampilan) */}
+      <form
+        onSubmit={handleSaveDisplayName}
+        className="rounded-3xl border border-slate-200 bg-white p-6 shadow-sm dark:border-slate-800 dark:bg-slate-900 space-y-4"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <UserCheck className="h-5 w-5 text-indigo-600 dark:text-indigo-400" />
+            <h2 className="font-display text-base font-extrabold text-slate-900 dark:text-white">
+              Profil Saya (Nama Tampilan)
+            </h2>
+          </div>
+          {profileNotice && (
+            <span className="text-xs font-bold text-emerald-600 dark:text-emerald-400">
+              {profileNotice}
+            </span>
+          )}
+        </div>
+        <div className="flex flex-col gap-3 sm:flex-row sm:items-end">
+          <div className="flex-1">
+            <label className="block text-xs font-bold text-slate-600 dark:text-slate-300">
+              Nama Tampilan di Ruang ({user.email || user.username})
+            </label>
+            <input
+              type="text"
+              required
+              value={displayNameDraft}
+              onChange={(e) => setDisplayNameDraft(e.target.value)}
+              placeholder="Nama lengkap atau panggilan..."
+              className="mt-1.5 w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-white"
+            />
+          </div>
+          <button
+            type="submit"
+            disabled={savingProfile}
+            className="inline-flex min-h-[42px] items-center justify-center gap-2 rounded-2xl bg-slate-900 px-5 py-2 text-xs font-bold text-white hover:bg-slate-800 disabled:opacity-60 dark:bg-indigo-600 dark:hover:bg-indigo-700 cursor-pointer"
+          >
+            <Save className="h-4 w-4" />
+            {savingProfile ? 'Menyimpan...' : 'Simpan Nama'}
+          </button>
+        </div>
+        {profileError && (
+          <p className="text-xs font-bold text-rose-600 dark:text-rose-400">{profileError}</p>
+        )}
+      </form>
 
       {/* Umum, Pemantik, Istilah & Tema Warna */}
       {isAdmin && (
@@ -509,10 +691,11 @@ export function WorkspaceSettings({
           <div className="flex justify-end">
             <button
               type="submit"
-              className="inline-flex min-h-[42px] items-center gap-2 rounded-2xl bg-indigo-600 px-5 py-2 text-xs font-bold text-white hover:bg-indigo-700 cursor-pointer"
+              disabled={savingGeneral}
+              className="inline-flex min-h-[42px] items-center gap-2 rounded-2xl bg-indigo-600 px-5 py-2 text-xs font-bold text-white hover:bg-indigo-700 disabled:opacity-60 cursor-pointer"
             >
               <Save className="h-4 w-4" />
-              Simpan Perubahan Ruang
+              {savingGeneral ? 'Menyimpan...' : 'Simpan Perubahan Ruang'}
             </button>
           </div>
         </form>
@@ -842,9 +1025,15 @@ export function WorkspaceSettings({
                   ) : (
                     <button
                       type="button"
-                      onClick={() => {
-                        const updated = switchActivePeriod(workspace.id, prd.id);
-                        if (updated) onWorkspaceUpdated(updated);
+                      onClick={async () => {
+                        try {
+                          const updated = await switchActivePeriod(workspace, prd.id);
+                          onWorkspaceUpdated(updated);
+                        } catch (err) {
+                          setSettingsError(
+                            translateFirebaseError(err, 'Gagal mengaktifkan periode.')
+                          );
+                        }
                       }}
                       className="rounded-lg bg-slate-100 px-2.5 py-1 font-bold text-slate-700 hover:bg-slate-200 dark:bg-slate-800 dark:text-slate-200 cursor-pointer"
                     >
@@ -886,32 +1075,20 @@ export function WorkspaceSettings({
         </div>
       )}
 
-      {/* Manajemen Anggota & Reset Password */}
+      {/* Manajemen Anggota & Peran */}
       {isAdmin && (
         <section className="rounded-3xl border border-slate-200 bg-white p-6 shadow-sm dark:border-slate-800 dark:bg-slate-900 space-y-4">
-          <div className="flex items-center gap-2">
-            <Users className="h-5 w-5 text-indigo-600 dark:text-indigo-400" />
-            <h2 className="font-display text-lg font-extrabold text-slate-900 dark:text-white">
-              Anggota Ruang &amp; Reset Password ({workspace.members.length})
-            </h2>
-          </div>
-
-          {resetResult && (
-            <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-amber-200 bg-amber-50 p-4 text-xs text-amber-900 dark:border-amber-900/50 dark:bg-amber-950/30 dark:text-amber-200">
-              <span>
-                Password sementara untuk <strong>@{resetResult.username}</strong>:{' '}
-                <code className="font-mono font-bold text-sm">{resetResult.tempPassword}</code>{' '}
-                (berikan langsung kepada yang bersangkutan).
-              </span>
-              <button
-                type="button"
-                onClick={() => setResetResult(null)}
-                className="font-bold underline cursor-pointer"
-              >
-                Tutup
-              </button>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Users className="h-5 w-5 text-indigo-600 dark:text-indigo-400" />
+              <h2 className="font-display text-lg font-extrabold text-slate-900 dark:text-white">
+                Anggota Ruang &amp; Peran ({workspace.members.length})
+              </h2>
             </div>
-          )}
+            <span className="text-xs text-slate-500 dark:text-slate-400">
+              Pemulihan kata sandi menggunakan tautan &ldquo;Lupa password&rdquo; ke email masing-masing.
+            </span>
+          </div>
 
           <div className="divide-y divide-slate-100 dark:divide-slate-800">
             {workspace.members.map((m) => (
@@ -923,7 +1100,7 @@ export function WorkspaceSettings({
                   <p className="text-sm font-bold text-slate-900 dark:text-white">
                     {m.displayName}{' '}
                     <span className="font-mono text-xs font-normal text-slate-500">
-                      @{m.username}
+                      {m.email || `@${m.username}`}
                     </span>
                   </p>
                 </div>
@@ -932,14 +1109,15 @@ export function WorkspaceSettings({
                   <select
                     value={m.role}
                     disabled={m.userId === user.id}
-                    onChange={(e) => {
-                      const updated = updateMemberRole(
-                        workspace.id,
-                        m.userId,
-                        e.target.value as WorkspaceRole,
-                        m.bidangId
-                      );
-                      if (updated) onWorkspaceUpdated(updated);
+                    onChange={async (e) => {
+                      const nextRole = e.target.value as WorkspaceRole;
+                      try {
+                        await updateMemberRole(workspace.id, m.userId, nextRole, m.bidangId);
+                      } catch (err) {
+                        setSettingsError(
+                          translateFirebaseError(err, 'Gagal mengubah peran anggota.')
+                        );
+                      }
                     }}
                     className="rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs font-bold text-slate-700 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200"
                   >
@@ -948,21 +1126,47 @@ export function WorkspaceSettings({
                     <option value="anggota">Anggota / Siswa</option>
                     <option value="pengamat">Pengamat / Pembina</option>
                   </select>
-
-                  {m.userId !== user.id && (
-                    <button
-                      type="button"
-                      onClick={() => handleResetMemberPass(m.userId, m.username)}
-                      className="inline-flex items-center gap-1 rounded-xl border border-slate-200 px-3 py-1.5 text-xs font-bold text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800 cursor-pointer"
-                    >
-                      <KeyRound className="h-3.5 w-3.5" />
-                      Reset Password
-                    </button>
-                  )}
                 </div>
               </div>
             ))}
           </div>
+        </section>
+      )}
+
+      {/* Data Contoh Realistis (Opsional untuk Admin) */}
+      {isAdmin && (
+        <section className="rounded-3xl border border-slate-200 bg-white p-6 shadow-sm dark:border-slate-800 dark:bg-slate-900 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <div className="flex items-center gap-2">
+                <Database className="h-5 w-5 text-emerald-600 dark:text-emerald-400" />
+                <h2 className="font-display text-base font-extrabold text-slate-900 dark:text-white">
+                  Data Contoh Realistis
+                </h2>
+              </div>
+              <p className="mt-1 text-xs text-slate-600 dark:text-slate-400">
+                Ingin menguji alur lengkap? Tambahkan contoh kartu ide, tambahan ide, program kerja,
+                dan catatan monev langsung ke ruang ini.
+              </p>
+            </div>
+            <button
+              type="button"
+              disabled={seedingSample}
+              onClick={handleSeedSampleData}
+              className="inline-flex min-h-[42px] items-center gap-2 rounded-2xl border border-emerald-200 bg-emerald-50 px-4 py-2 text-xs font-bold text-emerald-800 hover:bg-emerald-100 disabled:opacity-60 dark:border-emerald-900 dark:bg-emerald-950/40 dark:text-emerald-300 cursor-pointer"
+            >
+              <Database className="h-4 w-4" />
+              {seedingSample ? 'Mengisi data contoh...' : 'Isi data contoh'}
+            </button>
+          </div>
+          {seedNotice && (
+            <p className="text-xs font-bold text-emerald-600 dark:text-emerald-400">
+              {seedNotice}
+            </p>
+          )}
+          {seedError && (
+            <p className="text-xs font-bold text-rose-600 dark:text-rose-400">{seedError}</p>
+          )}
         </section>
       )}
     </div>

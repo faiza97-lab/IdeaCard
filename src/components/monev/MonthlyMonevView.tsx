@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   Bar,
   BarChart,
@@ -9,13 +9,20 @@ import {
   YAxis,
 } from 'recharts';
 import { Calendar, Check, Printer, Save } from 'lucide-react';
+import { translateFirebaseError } from '../../services/authService';
 import {
-  getMonthlyMonevNote,
-  getMonthlySummary,
+  getMonthlySummaryFromLists,
   getProgramHealthSignal,
   saveMonthlyMonevNote,
 } from '../../services/monevService';
-import { User, Workspace, WorkspaceRole } from '../../types/ideacard';
+import {
+  Idea,
+  MonthlyMonevNote,
+  Program,
+  User,
+  Workspace,
+  WorkspaceRole,
+} from '../../types/ideacard';
 import {
   BIDANG_COLOR_MAP,
   formatMonthLabelId,
@@ -26,40 +33,65 @@ interface MonthlyMonevViewProps {
   workspace: Workspace;
   user: User;
   role: WorkspaceRole;
+  programs: Program[];
+  ideas: Idea[];
+  monthlyNotes: MonthlyMonevNote[];
 }
 
-export function MonthlyMonevView({ workspace, user, role }: MonthlyMonevViewProps) {
-  const [monthKey, setMonthKey] = useState('2026-11');
-  const existingNote = getMonthlyMonevNote(workspace.id, monthKey);
+export function MonthlyMonevView({
+  workspace,
+  user,
+  role,
+  programs,
+  ideas,
+  monthlyNotes,
+}: MonthlyMonevViewProps) {
+  const [monthKey, setMonthKey] = useState(() => new Date().toISOString().slice(0, 7));
+  const existingNote = monthlyNotes.find(
+    (n) => n.monthKey === monthKey || n.id === monthKey
+  );
   const [evalDraft, setEvalDraft] = useState(existingNote?.evaluationSummary || '');
   const [followUpDraft, setFollowUpDraft] = useState(existingNote?.followUpPlan || '');
   const [savedFlag, setSavedFlag] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState('');
 
   const canEdit = role === 'admin' || role === 'pengelola';
   const summary = useMemo(
-    () => getMonthlySummary(workspace.id, monthKey),
-    [workspace.id, monthKey]
+    () => getMonthlySummaryFromLists(programs, ideas, monthKey),
+    [programs, ideas, monthKey]
   );
 
-  // Sync draft when month changes
+  useEffect(() => {
+    setEvalDraft(existingNote?.evaluationSummary || '');
+    setFollowUpDraft(existingNote?.followUpPlan || '');
+    setSaveError('');
+  }, [monthKey, existingNote?.updatedAt]);
+
   function handleMonthChange(nextMonth: string) {
     setMonthKey(nextMonth);
-    const note = getMonthlyMonevNote(workspace.id, nextMonth);
-    setEvalDraft(note?.evaluationSummary || '');
-    setFollowUpDraft(note?.followUpPlan || '');
   }
 
-  function handleSaveNote(e: React.FormEvent) {
+  async function handleSaveNote(e: React.FormEvent) {
     e.preventDefault();
-    saveMonthlyMonevNote({
-      workspaceId: workspace.id,
-      monthKey,
-      evaluationSummary: evalDraft,
-      followUpPlan: followUpDraft,
-      updatedBy: user.displayName || user.username,
-    });
-    setSavedFlag(true);
-    setTimeout(() => setSavedFlag(false), 2500);
+    if (saving) return;
+    setSaving(true);
+    setSaveError('');
+    try {
+      await saveMonthlyMonevNote({
+        workspaceId: workspace.id,
+        monthKey,
+        evaluationSummary: evalDraft,
+        followUpPlan: followUpDraft,
+        updatedBy: user.displayName || user.username,
+      });
+      setSavedFlag(true);
+      setTimeout(() => setSavedFlag(false), 2500);
+    } catch (err) {
+      setSaveError(translateFirebaseError(err, 'Gagal menyimpan catatan bulanan.'));
+    } finally {
+      setSaving(false);
+    }
   }
 
   // Laporan otomatis per Bidang
@@ -380,14 +412,19 @@ export function MonthlyMonevView({ workspace, user, role }: MonthlyMonevViewProp
           </div>
         </div>
 
+        {saveError && (
+          <p className="text-xs font-bold text-rose-600 dark:text-rose-400">{saveError}</p>
+        )}
+
         {canEdit && (
           <div className="no-print flex justify-end">
             <button
               type="submit"
-              className="inline-flex min-h-[42px] items-center gap-2 rounded-2xl bg-indigo-600 px-5 py-2 text-xs font-bold text-white hover:bg-indigo-700 cursor-pointer"
+              disabled={saving}
+              className="inline-flex min-h-[42px] items-center gap-2 rounded-2xl bg-indigo-600 px-5 py-2 text-xs font-bold text-white hover:bg-indigo-700 disabled:opacity-60 cursor-pointer"
             >
               <Save className="h-4 w-4" />
-              Simpan Catatan Bulanan
+              {saving ? 'Menyimpan...' : 'Simpan Catatan Bulanan'}
             </button>
           </div>
         )}

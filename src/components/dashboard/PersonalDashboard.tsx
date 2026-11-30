@@ -12,12 +12,19 @@ import {
 } from 'lucide-react';
 import {
   computeUserBadges,
-  getMyIdeas,
-  getUserReflections,
+  getMyIdeasFromList,
 } from '../../services/ideaService';
-import { getOverdueReminders } from '../../services/monevService';
+import { getOverdueRemindersFromList } from '../../services/monevService';
 import { updateWorkspace } from '../../services/workspaceService';
-import { Idea, IdeaStatus, User, Workspace, WorkspaceRole } from '../../types/ideacard';
+import {
+  Idea,
+  IdeaStatus,
+  Program,
+  ReflectionEntry,
+  User,
+  Workspace,
+  WorkspaceRole,
+} from '../../types/ideacard';
 import {
   ACCENT_THEME_MAP,
   BIDANG_COLOR_MAP,
@@ -29,6 +36,10 @@ interface PersonalDashboardProps {
   workspace: Workspace;
   user: User;
   role: WorkspaceRole;
+  ideas: Idea[];
+  myIdeaIds: Set<string>;
+  programs: Program[];
+  reflections: ReflectionEntry[];
   onWorkspaceUpdated: (ws: Workspace) => void;
   onOpenWriteIdea: () => void;
   onSelectIdea: (idea: Idea) => void;
@@ -39,6 +50,10 @@ export function PersonalDashboard({
   workspace,
   user,
   role,
+  ideas,
+  myIdeaIds,
+  programs,
+  reflections,
   onWorkspaceUpdated,
   onOpenWriteIdea,
   onSelectIdea,
@@ -47,12 +62,18 @@ export function PersonalDashboard({
   const [statusFilter, setStatusFilter] = useState<'semua' | IdeaStatus>('semua');
   const [editingPrompt, setEditingPrompt] = useState(false);
   const [promptDraft, setPromptDraft] = useState(workspace.activePrompt);
+  const [savingPrompt, setSavingPrompt] = useState(false);
+  const [promptError, setPromptError] = useState('');
 
-  const myIdeas = getMyIdeas(workspace.id, user.id);
-  const badges = computeUserBadges(workspace.id, user.id);
-  const reflections = getUserReflections(workspace.id, user.id);
+  const myIdeas = getMyIdeasFromList(ideas, user.id, myIdeaIds);
+  const badges = computeUserBadges(ideas, user.id, myIdeaIds);
+  const activePeriodPrograms = programs.filter(
+    (p) => !workspace.activePeriodId || p.periodId === workspace.activePeriodId
+  );
   const overdueReminders =
-    role === 'admin' || role === 'pengelola' ? getOverdueReminders(workspace.id) : [];
+    role === 'admin' || role === 'pengelola'
+      ? getOverdueRemindersFromList(activePeriodPrograms)
+      : [];
 
   const filteredIdeas =
     statusFilter === 'semua'
@@ -70,12 +91,20 @@ export function PersonalDashboard({
 
   const accent = ACCENT_THEME_MAP[workspace.accentTheme] || ACCENT_THEME_MAP.indigo;
 
-  function handleSavePrompt(e: React.FormEvent) {
+  async function handleSavePrompt(e: React.FormEvent) {
     e.preventDefault();
-    const updated = { ...workspace, activePrompt: promptDraft.trim() };
-    updateWorkspace(updated);
-    onWorkspaceUpdated(updated);
-    setEditingPrompt(false);
+    setPromptError('');
+    setSavingPrompt(true);
+    try {
+      const updated = { ...workspace, activePrompt: promptDraft.trim() };
+      await updateWorkspace(updated, { syncDivisions: false, currentUserUid: user.id });
+      onWorkspaceUpdated(updated);
+      setEditingPrompt(false);
+    } catch {
+      setPromptError('Gagal menyimpan pertanyaan pemantik. Periksa koneksi dan coba lagi.');
+    } finally {
+      setSavingPrompt(false);
+    }
   }
 
   return (
@@ -139,10 +168,11 @@ export function PersonalDashboard({
                 <div className="flex items-center gap-2">
                   <button
                     type="submit"
-                    className="inline-flex min-h-[38px] items-center gap-1 rounded-xl bg-indigo-600 px-3.5 py-1.5 text-xs font-bold text-white cursor-pointer"
+                    disabled={savingPrompt}
+                    className="inline-flex min-h-[38px] items-center gap-1 rounded-xl bg-indigo-600 px-3.5 py-1.5 text-xs font-bold text-white disabled:opacity-60 cursor-pointer"
                   >
                     <Check className="h-3.5 w-3.5" />
-                    Simpan Pemantik
+                    {savingPrompt ? 'Menyimpan...' : 'Simpan Pemantik'}
                   </button>
                   <button
                     type="button"
@@ -152,6 +182,9 @@ export function PersonalDashboard({
                     Batal
                   </button>
                 </div>
+                {promptError && (
+                  <p className="text-xs font-bold text-rose-600">{promptError}</p>
+                )}
               </form>
             ) : (
               <h1

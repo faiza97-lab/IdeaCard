@@ -1,5 +1,25 @@
 import {
-  AnonymousVaultEntry,
+  arrayRemove,
+  arrayUnion,
+  collection,
+  doc,
+  getDoc,
+  getDocs,
+  onSnapshot,
+  query,
+  setDoc,
+  updateDoc,
+  where,
+  writeBatch,
+} from 'firebase/firestore';
+import {
+  OperationType,
+  db,
+  generateId,
+  logFirestoreError,
+  translateFirebaseError,
+} from '../firebase';
+import {
   AppNotification,
   AppreciationBadge,
   Idea,
@@ -13,9 +33,7 @@ import {
   ViolationReport,
   WorkspaceRole,
 } from '../types/ideacard';
-import { STORAGE_KEYS, generateId, readStorage, writeStorage } from './storageService';
 
-// Filter kata kasar / perundungan dasar Bahasa Indonesia
 const BLOCKED_WORDS = [
   'bodoh',
   'goblok',
@@ -40,35 +58,315 @@ export function checkProfanity(text: string): { clean: boolean; flaggedWords: st
   return { clean: flaggedWords.length === 0, flaggedWords };
 }
 
-export function getAllIdeas(): Idea[] {
-  return readStorage<Idea[]>(STORAGE_KEYS.IDEAS, []);
+function mapIdeaDoc(id: string, workspaceId: string, d: Record<string, unknown>): Idea {
+  const isAnon = Boolean(d.isAnonymous);
+  const authorUid = d.authorUid ? String(d.authorUid) : null;
+  const authorName = isAnon
+    ? 'Anonim'
+    : String(d.authorName || d.authorDisplayName || 'Anggota');
+
+  return {
+    id,
+    workspaceId,
+    periodId: String(d.periodId || ''),
+    title: String(d.title || ''),
+    content: String(d.body ?? d.content ?? ''),
+    category: String(d.category || 'Solusi'),
+    bidangId: String(d.divisionId ?? d.bidangId ?? ''),
+    proposalType: (d.type ?? d.proposalType ?? 'program') as ProposalType,
+    estimatedBenefit: String(d.estimatedBenefit || ''),
+    isAnonymous: isAnon,
+    showAuthorNameInPublic: isAnon ? true : d.showAuthorNameInPublic !== false,
+    authorId: isAnon ? null : authorUid,
+    authorDisplayName: authorName,
+    wantOralDiscussion: Boolean(d.wantOralDiscussion),
+    status: (d.status || 'Baru') as IdeaStatus,
+    statusReason: d.statusReason ? String(d.statusReason) : undefined,
+    moderationStatus: (d.moderationStatus || 'menunggu') as ModerationStatus,
+    themeGroup: String(d.themeGroup || 'Belum Dikelompokkan'),
+    votes: Array.isArray(d.votes) ? (d.votes as string[]) : [],
+    additions: [],
+    comments: [],
+    linkedProgramId: d.linkedProgramId ? String(d.linkedProgramId) : undefined,
+    createdAt: String(d.createdAt || new Date().toISOString()),
+    updatedAt: String(d.updatedAt || d.createdAt || new Date().toISOString()),
+  };
 }
 
-export function getIdeasByWorkspace(workspaceId: string, periodId?: string): Idea[] {
-  return getAllIdeas()
-    .filter((i) => i.workspaceId === workspaceId && (!periodId || i.periodId === periodId))
-    .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
-}
+export function subscribeWorkspaceIdeas(
+  workspaceId: string,
+  userId: string,
+  isManager: boolean,
+  onUpdate: (ideas: Idea[], myIdeaIds: Set<string>) => void,
+  onError?: (msg: string) => void
+): () => void {
+  if (!db) {
+    onUpdate([], new Set());
+    return () => {};
+  }
 
-export function getMyIdeas(workspaceId: string, userId: string): Idea[] {
-  const vault = readStorage<AnonymousVaultEntry[]>(STORAGE_KEYS.ANON_VAULT, []);
-  const myAnonIdeaIds = new Set(
-    vault.filter((v) => v.workspaceId === workspaceId && v.authorId === userId).map((v) => v.ideaId)
+  const baseIdeasMap = new Map<string, Idea>();
+  const approvedMap = new Map<string, Idea>();
+  const myDirectMap = new Map<string, Idea>();
+  const myAnonFetchedMap = new Map<string, Idea>();
+  const myIdeaIds = new Set<string>();
+
+  const additionsMap = new Map<string, IdeaAddition[]>();
+  const commentsMap = new Map<string, IdeaComment[]>();
+  const subUnsubs = new Map<string, () => void>();
+
+  const emit = () => {
+    const merged = new Map<string, Idea>();
+    if (isManager) {
+      baseIdeasMap.forEach((idea, id) => merged.set(id, idea));
+    } else {
+      myAnonFetchedMap.forEach((idea, id) => merged.set(id, idea));
+      myDirectMap.forEach((idea, id) => merged.set(id, idea));
+      approvedMap.forEach((idea, id) => merged.set(id, idea));
+    }
+
+    // Sync subcollection listeners for active idea IDs
+    const activeIds = new Set(merged.keys());
+    subUnsubs.forEach((unsub, id) => {
+      if (!activeIds.has(id)) {
+        unsub();
+        subUnsubs.delete(id);
+        additionsMap.delete(id);
+        commentsMap.delete(id);
+      }
+    });
+
+    activeIds.forEach((ideaId) => {
+      if (subUnsubs.has(ideaId)) return;
+
+      const unsubDev = onSnapshot(
+        collection(db!, 'workspaces', workspaceId, 'ideas', ideaId, 'developments'),
+        (snap) => {
+          const list: IdeaAddition[] = snap.docs
+            .map((d) => {
+              const data = d.data();
+              return {
+                id: d.id,
+                ideaId,
+                authorId: String(data.authorId || ''),
+                authorDisplay: String(data.authorDisplay || 'Anggota'),
+                isAnonymous: Boolean(data.isAnonymous),
+                content: String(data.content || ''),
+                createdAt: String(data.createdAt || ''),
+              };
+            })
+            .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+          additionsMap.set(ideaId, list);
+          emitOnlyList();
+        },
+        (err) => {
+          logFirestoreError(err, OperationType.LIST, `workspaces/${workspaceId}/ideas/${ideaId}/developments`);
+        }
+      );
+
+      let unsubCmt: () => void;
+      const cmtCol = collection(db!, 'workspaces', workspaceId, 'ideas', ideaId, 'comments');
+      if (isManager) {
+        unsubCmt = onSnapshot(
+          cmtCol,
+          (snap) => {
+            const list: IdeaComment[] = snap.docs
+              .map((d) => mapCommentDoc(d.id, ideaId, d.data()))
+              .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+            commentsMap.set(ideaId, list);
+            emitOnlyList();
+          },
+          (err) => {
+            logFirestoreError(err, OperationType.LIST, `workspaces/${workspaceId}/ideas/${ideaId}/comments`);
+          }
+        );
+      } else {
+        const cmtApproved = new Map<string, IdeaComment>();
+        const cmtMine = new Map<string, IdeaComment>();
+        const mergeCmt = () => {
+          const all = new Map<string, IdeaComment>();
+          cmtMine.forEach((c, id) => all.set(id, c));
+          cmtApproved.forEach((c, id) => all.set(id, c));
+          commentsMap.set(
+            ideaId,
+            Array.from(all.values()).sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+          );
+          emitOnlyList();
+        };
+        const u1 = onSnapshot(
+          query(cmtCol, where('moderationStatus', '==', 'disetujui')),
+          (snap) => {
+            cmtApproved.clear();
+            snap.docs.forEach((d) => cmtApproved.set(d.id, mapCommentDoc(d.id, ideaId, d.data())));
+            mergeCmt();
+          }
+        );
+        const u2 = onSnapshot(
+          query(cmtCol, where('authorId', '==', userId)),
+          (snap) => {
+            cmtMine.clear();
+            snap.docs.forEach((d) => cmtMine.set(d.id, mapCommentDoc(d.id, ideaId, d.data())));
+            mergeCmt();
+          }
+        );
+        unsubCmt = () => {
+          u1();
+          u2();
+        };
+      }
+
+      subUnsubs.set(ideaId, () => {
+        unsubDev();
+        unsubCmt();
+      });
+    });
+
+    emitOnlyList();
+  };
+
+  const emitOnlyList = () => {
+    const merged = new Map<string, Idea>();
+    if (isManager) {
+      baseIdeasMap.forEach((idea, id) => merged.set(id, idea));
+    } else {
+      myAnonFetchedMap.forEach((idea, id) => merged.set(id, idea));
+      myDirectMap.forEach((idea, id) => merged.set(id, idea));
+      approvedMap.forEach((idea, id) => merged.set(id, idea));
+    }
+    const list = Array.from(merged.values())
+      .map((idea) => ({
+        ...idea,
+        additions: additionsMap.get(idea.id) || idea.additions || [],
+        comments: commentsMap.get(idea.id) || idea.comments || [],
+      }))
+      .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+    onUpdate(list, new Set(myIdeaIds));
+  };
+
+  const unsubs: (() => void)[] = [];
+
+  // Selalu pantau daftar ide milik sendiri (termasuk anonim) di users/{uid}/myIdeas
+  const unsubMyRefs = onSnapshot(
+    query(collection(db, 'users', userId, 'myIdeas'), where('workspaceId', '==', workspaceId)),
+    async (snap) => {
+      myIdeaIds.clear();
+      const missingIds: string[] = [];
+      snap.docs.forEach((d) => {
+        myIdeaIds.add(d.id);
+        if (!isManager && !approvedMap.has(d.id) && !myDirectMap.has(d.id)) {
+          missingIds.push(d.id);
+        }
+      });
+
+      if (!isManager && missingIds.length > 0) {
+        await Promise.all(
+          missingIds.map(async (ideaId) => {
+            try {
+              const docSnap = await getDoc(doc(db!, 'workspaces', workspaceId, 'ideas', ideaId));
+              if (docSnap.exists()) {
+                myAnonFetchedMap.set(
+                  ideaId,
+                  mapIdeaDoc(ideaId, workspaceId, docSnap.data() as Record<string, unknown>)
+                );
+              }
+            } catch {
+              // Abaikan jika ide sudah dihapus
+            }
+          })
+        );
+      }
+      emit();
+    },
+    (err) => {
+      logFirestoreError(err, OperationType.LIST, `users/${userId}/myIdeas`);
+    }
   );
-  return getIdeasByWorkspace(workspaceId).filter(
-    (idea) => idea.authorId === userId || myAnonIdeaIds.has(idea.id)
-  );
+  unsubs.push(unsubMyRefs);
+
+  const ideasRef = collection(db, 'workspaces', workspaceId, 'ideas');
+
+  if (isManager) {
+    const unsubAll = onSnapshot(
+      ideasRef,
+      (snap) => {
+        baseIdeasMap.clear();
+        snap.docs.forEach((d) => {
+          baseIdeasMap.set(d.id, mapIdeaDoc(d.id, workspaceId, d.data() as Record<string, unknown>));
+        });
+        emit();
+      },
+      (err) => {
+        logFirestoreError(err, OperationType.LIST, `workspaces/${workspaceId}/ideas`);
+        onError?.(translateFirebaseError(err, 'Gagal memuat daftar ide.'));
+      }
+    );
+    unsubs.push(unsubAll);
+  } else {
+    const unsubApproved = onSnapshot(
+      query(ideasRef, where('moderationStatus', '==', 'disetujui')),
+      (snap) => {
+        approvedMap.clear();
+        snap.docs.forEach((d) => {
+          approvedMap.set(d.id, mapIdeaDoc(d.id, workspaceId, d.data() as Record<string, unknown>));
+        });
+        emit();
+      },
+      (err) => {
+        logFirestoreError(err, OperationType.LIST, `workspaces/${workspaceId}/ideas`);
+        onError?.(translateFirebaseError(err, 'Gagal memuat daftar ide publik.'));
+      }
+    );
+    const unsubMine = onSnapshot(
+      query(ideasRef, where('authorUid', '==', userId)),
+      (snap) => {
+        myDirectMap.clear();
+        snap.docs.forEach((d) => {
+          myDirectMap.set(d.id, mapIdeaDoc(d.id, workspaceId, d.data() as Record<string, unknown>));
+        });
+        emit();
+      },
+      (err) => {
+        logFirestoreError(err, OperationType.LIST, `workspaces/${workspaceId}/ideas`);
+      }
+    );
+    unsubs.push(unsubApproved, unsubMine);
+  }
+
+  return () => {
+    unsubs.forEach((u) => u());
+    subUnsubs.forEach((u) => u());
+    subUnsubs.clear();
+  };
 }
 
-export function getPublicIdeas(workspaceId: string, periodId?: string): Idea[] {
-  return getIdeasByWorkspace(workspaceId, periodId).filter(
+function mapCommentDoc(id: string, ideaId: string, data: Record<string, unknown>): IdeaComment {
+  return {
+    id,
+    ideaId,
+    authorId: String(data.authorId || ''),
+    authorDisplay: String(data.authorDisplay || 'Anggota'),
+    authorRole: (data.authorRole || 'anggota') as WorkspaceRole,
+    isAdvisorNote: Boolean(data.isAdvisorNote),
+    content: String(data.content || ''),
+    moderationStatus: (data.moderationStatus || 'menunggu') as ModerationStatus,
+    createdAt: String(data.createdAt || ''),
+  };
+}
+
+export function getMyIdeasFromList(ideas: Idea[], userId: string, myIdeaIds: Set<string>): Idea[] {
+  return ideas.filter((idea) => idea.authorId === userId || myIdeaIds.has(idea.id));
+}
+
+export function getPublicIdeasFromList(ideas: Idea[], periodId?: string): Idea[] {
+  return ideas.filter(
     (idea) =>
+      (!periodId || idea.periodId === periodId) &&
       idea.moderationStatus === 'disetujui' &&
       (idea.isAnonymous || idea.showAuthorNameInPublic)
   );
 }
 
-export function createIdea(params: {
+export async function createIdea(params: {
   workspaceId: string;
   periodId: string;
   user: User;
@@ -82,7 +380,10 @@ export function createIdea(params: {
   showAuthorNameInPublic: boolean;
   wantOralDiscussion: boolean;
   autoApproveModeration?: boolean;
-}): { idea: Idea } | { error: string } {
+}): Promise<{ idea: Idea } | { error: string }> {
+  if (!db) {
+    return { error: 'Firebase belum dikonfigurasi.' };
+  }
   const profanity = checkProfanity(`${params.title} ${params.content} ${params.estimatedBenefit}`);
   if (!profanity.clean) {
     return {
@@ -95,57 +396,94 @@ export function createIdea(params: {
   const display = params.isAnonymous
     ? 'Anonim'
     : params.user.displayName || params.user.username;
+  const moderationStatus: ModerationStatus = params.autoApproveModeration ? 'disetujui' : 'menunggu';
 
-  const newIdea: Idea = {
-    id: ideaId,
-    workspaceId: params.workspaceId,
-    periodId: params.periodId,
-    title: params.title.trim(),
-    content: params.content.trim(),
-    category: params.category,
-    bidangId: params.bidangId,
-    proposalType: params.proposalType,
-    estimatedBenefit: params.estimatedBenefit.trim(),
-    isAnonymous: params.isAnonymous,
-    showAuthorNameInPublic: params.isAnonymous ? true : params.showAuthorNameInPublic,
-    authorId: params.isAnonymous ? null : params.user.id,
-    authorDisplayName: display,
-    wantOralDiscussion: params.wantOralDiscussion,
-    status: 'Baru',
-    moderationStatus: params.autoApproveModeration ? 'disetujui' : 'menunggu',
-    themeGroup: 'Belum Dikelompokkan',
-    votes: [],
-    additions: [],
-    comments: [],
-    createdAt: now,
-    updatedAt: now,
-  };
+  try {
+    const batch = writeBatch(db);
+    const ideaRef = doc(db, 'workspaces', params.workspaceId, 'ideas', ideaId);
+    batch.set(ideaRef, {
+      title: params.title.trim(),
+      body: params.content.trim(),
+      content: params.content.trim(),
+      category: params.category,
+      divisionId: params.bidangId,
+      bidangId: params.bidangId,
+      type: params.proposalType,
+      proposalType: params.proposalType,
+      estimatedBenefit: params.estimatedBenefit.trim(),
+      isAnonymous: params.isAnonymous,
+      showAuthorNameInPublic: params.isAnonymous ? true : params.showAuthorNameInPublic,
+      authorUid: params.isAnonymous ? null : params.user.id,
+      authorName: display,
+      wantOralDiscussion: params.wantOralDiscussion,
+      status: 'Baru',
+      moderationStatus,
+      themeGroup: 'Belum Dikelompokkan',
+      votes: [],
+      periodId: params.periodId,
+      createdAt: now,
+      updatedAt: now,
+    });
 
-  const ideas = getAllIdeas();
-  writeStorage(STORAGE_KEYS.IDEAS, [newIdea, ...ideas]);
+    if (params.isAnonymous) {
+      batch.set(doc(db, 'workspaces', params.workspaceId, 'private_authors', ideaId), {
+        authorUid: params.user.id,
+        authorName: params.user.displayName || params.user.username,
+        authorEmail: params.user.email,
+        createdAt: now,
+      });
+    }
 
-  // Simpan identitas penulis anonim di penyimpanan terpisah
-  if (params.isAnonymous) {
-    const vault = readStorage<AnonymousVaultEntry[]>(STORAGE_KEYS.ANON_VAULT, []);
-    vault.push({
-      ideaId,
+    // Simpan referensi di users/{uid}/myIdeas agar riwayat & lencana tetap terhitung walau anonim
+    batch.set(doc(db, 'users', params.user.id, 'myIdeas', ideaId), {
       workspaceId: params.workspaceId,
-      authorId: params.user.id,
-      authorUsername: params.user.username,
+      ideaId,
+      isAnonymous: params.isAnonymous,
       createdAt: now,
     });
-    writeStorage(STORAGE_KEYS.ANON_VAULT, vault);
-  }
 
-  return { idea: newIdea };
+    await batch.commit();
+
+    const newIdea: Idea = {
+      id: ideaId,
+      workspaceId: params.workspaceId,
+      periodId: params.periodId,
+      title: params.title.trim(),
+      content: params.content.trim(),
+      category: params.category,
+      bidangId: params.bidangId,
+      proposalType: params.proposalType,
+      estimatedBenefit: params.estimatedBenefit.trim(),
+      isAnonymous: params.isAnonymous,
+      showAuthorNameInPublic: params.isAnonymous ? true : params.showAuthorNameInPublic,
+      authorId: params.isAnonymous ? null : params.user.id,
+      authorDisplayName: display,
+      wantOralDiscussion: params.wantOralDiscussion,
+      status: 'Baru',
+      moderationStatus,
+      themeGroup: 'Belum Dikelompokkan',
+      votes: [],
+      additions: [],
+      comments: [],
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    return { idea: newIdea };
+  } catch (err) {
+    logFirestoreError(err, OperationType.CREATE, `workspaces/${params.workspaceId}/ideas/${ideaId}`);
+    return { error: translateFirebaseError(err, 'Gagal mengirim kartu ide ke server.') };
+  }
 }
 
-export function addIdeaExtension(params: {
-  ideaId: string;
+export async function addIdeaExtension(params: {
+  workspaceId: string;
+  idea: Idea;
   user: User;
   content: string;
   isAnonymous: boolean;
-}): { idea: Idea } | { error: string } {
+}): Promise<{ ok: true } | { error: string }> {
+  if (!db) return { error: 'Firebase belum dikonfigurasi.' };
   const profanity = checkProfanity(params.content);
   if (!profanity.clean) {
     return {
@@ -153,353 +491,449 @@ export function addIdeaExtension(params: {
     };
   }
 
-  const ideas = getAllIdeas();
-  const idx = ideas.findIndex((i) => i.id === params.ideaId);
-  if (idx === -1) return { error: 'Ide tidak ditemukan.' };
+  const devId = generateId('add');
+  const now = new Date().toISOString();
+  const authorDisplay = params.isAnonymous
+    ? 'Pengembang Anonim'
+    : params.user.displayName || params.user.username;
 
-  const addition: IdeaAddition = {
-    id: generateId('add'),
-    ideaId: params.ideaId,
-    authorId: params.user.id,
-    authorDisplay: params.isAnonymous
-      ? 'Pengembang Anonim'
-      : params.user.displayName || params.user.username,
-    isAnonymous: params.isAnonymous,
-    content: params.content.trim(),
-    createdAt: new Date().toISOString(),
-  };
+  try {
+    await setDoc(
+      doc(db, 'workspaces', params.workspaceId, 'ideas', params.idea.id, 'developments', devId),
+      {
+        ideaId: params.idea.id,
+        authorId: params.user.id,
+        authorDisplay,
+        isAnonymous: params.isAnonymous,
+        content: params.content.trim(),
+        createdAt: now,
+      }
+    );
 
-  const target = ideas[idx];
-  const updated: Idea = {
-    ...target,
-    additions: [...target.additions, addition],
-    updatedAt: new Date().toISOString(),
-  };
-  ideas[idx] = updated;
-  writeStorage(STORAGE_KEYS.IDEAS, ideas);
+    if (params.idea.authorId && params.idea.authorId !== params.user.id) {
+      await pushNotification({
+        workspaceId: params.workspaceId,
+        userId: params.idea.authorId,
+        title: 'Idemu dikembangkan!',
+        message: `${authorDisplay} menambahkan gagasan lanjutan pada "${params.idea.title}".`,
+        type: 'success',
+        linkTab: 'detail',
+        linkId: params.idea.id,
+      });
+    }
 
-  // Kirim notifikasi ke penulis ide (termasuk jika anonim melalui vault)
-  const ownerId = getIdeaTrueAuthorId(target);
-  if (ownerId && ownerId !== params.user.id) {
-    pushNotification({
-      workspaceId: target.workspaceId,
-      userId: ownerId,
-      title: 'Idemu dikembangkan!',
-      message: `${addition.authorDisplay} menambahkan gagasan lanjutan pada "${target.title}".`,
-      type: 'success',
-      linkTab: 'detail',
-      linkId: target.id,
-    });
+    return { ok: true };
+  } catch (err) {
+    logFirestoreError(err, OperationType.CREATE, `workspaces/${params.workspaceId}/ideas/${params.idea.id}/developments`);
+    return { error: translateFirebaseError(err, 'Gagal mengirim tambahan ide.') };
   }
-
-  return { idea: updated };
 }
 
-export function toggleVoteIdea(ideaId: string, userId: string): Idea | undefined {
-  const ideas = getAllIdeas();
-  const idx = ideas.findIndex((i) => i.id === ideaId);
-  if (idx === -1) return undefined;
-  const idea = ideas[idx];
-  const hasVoted = idea.votes.includes(userId);
-  const votes = hasVoted ? idea.votes.filter((v) => v !== userId) : [...idea.votes, userId];
-  const updated: Idea = { ...idea, votes, updatedAt: new Date().toISOString() };
-  ideas[idx] = updated;
-  writeStorage(STORAGE_KEYS.IDEAS, ideas);
-  return updated;
+export async function toggleVoteIdea(
+  workspaceId: string,
+  ideaId: string,
+  userId: string,
+  currentlyVoted: boolean
+): Promise<void> {
+  if (!db) return;
+  try {
+    await updateDoc(doc(db, 'workspaces', workspaceId, 'ideas', ideaId), {
+      votes: currentlyVoted ? arrayRemove(userId) : arrayUnion(userId),
+      updatedAt: new Date().toISOString(),
+    });
+  } catch (err) {
+    logFirestoreError(err, OperationType.UPDATE, `workspaces/${workspaceId}/ideas/${ideaId}`);
+    throw err;
+  }
 }
 
-export function addIdeaComment(params: {
+export async function addIdeaComment(params: {
+  workspaceId: string;
   ideaId: string;
   user: User;
   role: WorkspaceRole;
   content: string;
   isAdvisorNote?: boolean;
   autoApprove?: boolean;
-}): { idea: Idea } | { error: string } {
+}): Promise<{ ok: true } | { error: string }> {
+  if (!db) return { error: 'Firebase belum dikonfigurasi.' };
   const profanity = checkProfanity(params.content);
   if (!profanity.clean) {
     return {
       error: `Komentar terdeteksi mengandung kata yang kurang sopan (${profanity.flaggedWords.join(', ')}).`,
     };
   }
-  const ideas = getAllIdeas();
-  const idx = ideas.findIndex((i) => i.id === params.ideaId);
-  if (idx === -1) return { error: 'Ide tidak ditemukan.' };
 
-  const comment: IdeaComment = {
-    id: generateId('cmt'),
-    ideaId: params.ideaId,
-    authorId: params.user.id,
-    authorDisplay: params.user.displayName || params.user.username,
-    authorRole: params.role,
-    isAdvisorNote: params.isAdvisorNote,
-    content: params.content.trim(),
-    moderationStatus: params.autoApprove ? 'disetujui' : 'menunggu',
-    createdAt: new Date().toISOString(),
-  };
-
-  ideas[idx] = {
-    ...ideas[idx],
-    comments: [...ideas[idx].comments, comment],
-    updatedAt: new Date().toISOString(),
-  };
-  writeStorage(STORAGE_KEYS.IDEAS, ideas);
-  return { idea: ideas[idx] };
+  const cmtId = generateId('cmt');
+  try {
+    await setDoc(
+      doc(db, 'workspaces', params.workspaceId, 'ideas', params.ideaId, 'comments', cmtId),
+      {
+        ideaId: params.ideaId,
+        authorId: params.user.id,
+        authorDisplay: params.user.displayName || params.user.username,
+        authorRole: params.role,
+        isAdvisorNote: Boolean(params.isAdvisorNote),
+        content: params.content.trim(),
+        moderationStatus: params.autoApprove ? 'disetujui' : 'menunggu',
+        createdAt: new Date().toISOString(),
+      }
+    );
+    return { ok: true };
+  } catch (err) {
+    logFirestoreError(err, OperationType.CREATE, `workspaces/${params.workspaceId}/ideas/${params.ideaId}/comments`);
+    return { error: translateFirebaseError(err, 'Gagal mengirim komentar.') };
+  }
 }
 
-export function moderateComment(
+export async function moderateComment(
+  workspaceId: string,
   ideaId: string,
   commentId: string,
   decision: ModerationStatus
-): Idea | undefined {
-  const ideas = getAllIdeas();
-  const idx = ideas.findIndex((i) => i.id === ideaId);
-  if (idx === -1) return undefined;
-  ideas[idx] = {
-    ...ideas[idx],
-    comments: ideas[idx].comments.map((c) =>
-      c.id === commentId ? { ...c, moderationStatus: decision } : c
-    ),
-  };
-  writeStorage(STORAGE_KEYS.IDEAS, ideas);
-  return ideas[idx];
+): Promise<void> {
+  if (!db) return;
+  await updateDoc(
+    doc(db, 'workspaces', workspaceId, 'ideas', ideaId, 'comments', commentId),
+    { moderationStatus: decision }
+  );
 }
 
-export function updateIdeaStatus(
-  ideaId: string,
+export async function updateIdeaStatus(
+  workspaceId: string,
+  idea: Idea,
   status: IdeaStatus,
   reason?: string,
   linkedProgramId?: string
-): Idea | undefined {
-  const ideas = getAllIdeas();
-  const idx = ideas.findIndex((i) => i.id === ideaId);
-  if (idx === -1) return undefined;
-  const target = ideas[idx];
-  const updated: Idea = {
-    ...target,
+): Promise<void> {
+  if (!db) return;
+  const now = new Date().toISOString();
+  await updateDoc(doc(db, 'workspaces', workspaceId, 'ideas', idea.id), {
     status,
-    statusReason: reason?.trim() || target.statusReason,
-    linkedProgramId: linkedProgramId || target.linkedProgramId,
-    updatedAt: new Date().toISOString(),
-  };
-  ideas[idx] = updated;
-  writeStorage(STORAGE_KEYS.IDEAS, ideas);
+    statusReason: reason?.trim() || idea.statusReason || '',
+    ...(linkedProgramId ? { linkedProgramId } : {}),
+    updatedAt: now,
+  });
 
-  const ownerId = getIdeaTrueAuthorId(target);
-  if (ownerId) {
-    pushNotification({
-      workspaceId: target.workspaceId,
-      userId: ownerId,
+  if (idea.authorId) {
+    await pushNotification({
+      workspaceId,
+      userId: idea.authorId,
       title: `Status ide berubah: ${status}`,
       message: reason
-        ? `Ide "${target.title}" kini berstatus ${status}. Catatan: ${reason}`
-        : `Ide "${target.title}" kini berstatus ${status}.`,
+        ? `Ide "${idea.title}" kini berstatus ${status}. Catatan: ${reason}`
+        : `Ide "${idea.title}" kini berstatus ${status}.`,
       type: status === 'Ditolak' ? 'warning' : 'info',
       linkTab: 'detail',
-      linkId: target.id,
+      linkId: idea.id,
     });
   }
-  return updated;
 }
 
-export function updateIdeaModeration(
-  ideaId: string,
+export async function updateIdeaModeration(
+  workspaceId: string,
+  idea: Idea,
   moderationStatus: ModerationStatus,
   reason?: string
-): Idea | undefined {
-  const ideas = getAllIdeas();
-  const idx = ideas.findIndex((i) => i.id === ideaId);
-  if (idx === -1) return undefined;
-  const target = ideas[idx];
-  const updated: Idea = {
-    ...target,
+): Promise<void> {
+  if (!db) return;
+  const now = new Date().toISOString();
+  await updateDoc(doc(db, 'workspaces', workspaceId, 'ideas', idea.id), {
     moderationStatus,
-    status: moderationStatus === 'ditolak' ? 'Ditolak' : target.status,
-    statusReason: reason || target.statusReason,
-    updatedAt: new Date().toISOString(),
-  };
-  ideas[idx] = updated;
-  writeStorage(STORAGE_KEYS.IDEAS, ideas);
+    status: moderationStatus === 'ditolak' ? 'Ditolak' : idea.status,
+    statusReason: reason || idea.statusReason || '',
+    updatedAt: now,
+  });
 
-  const ownerId = getIdeaTrueAuthorId(target);
-  if (ownerId) {
-    pushNotification({
-      workspaceId: target.workspaceId,
-      userId: ownerId,
+  if (idea.authorId) {
+    await pushNotification({
+      workspaceId,
+      userId: idea.authorId,
       title:
         moderationStatus === 'disetujui'
           ? 'Idemu lolos moderasi!'
           : 'Ide perlu penyesuaian',
       message:
         moderationStatus === 'disetujui'
-          ? `Ide "${target.title}" sudah tampil di Dashboard Publik.`
-          : `Ide "${target.title}" tidak ditayangkan. ${reason || ''}`,
+          ? `Ide "${idea.title}" sudah tampil di Dashboard Publik.`
+          : `Ide "${idea.title}" tidak ditayangkan. ${reason || ''}`,
       type: moderationStatus === 'disetujui' ? 'success' : 'warning',
       linkTab: 'detail',
-      linkId: target.id,
+      linkId: idea.id,
     });
   }
-  return updated;
 }
 
-export function updateIdeaThemeGroup(ideaId: string, themeGroup: string): Idea | undefined {
-  const ideas = getAllIdeas();
-  const idx = ideas.findIndex((i) => i.id === ideaId);
-  if (idx === -1) return undefined;
-  const current = ideas[idx];
+export async function updateIdeaThemeGroup(
+  workspaceId: string,
+  idea: Idea,
+  themeGroup: string
+): Promise<void> {
+  if (!db) return;
   const nextStatus: IdeaStatus =
-    current.status === 'Baru' && themeGroup !== 'Belum Dikelompokkan'
+    idea.status === 'Baru' && themeGroup !== 'Belum Dikelompokkan'
       ? 'Dikelompokkan'
-      : current.status;
-  ideas[idx] = {
-    ...current,
+      : idea.status;
+  await updateDoc(doc(db, 'workspaces', workspaceId, 'ideas', idea.id), {
     themeGroup,
     status: nextStatus,
     updatedAt: new Date().toISOString(),
-  };
-  writeStorage(STORAGE_KEYS.IDEAS, ideas);
-  return ideas[idx];
+  });
 }
 
-// Pencarian identitas asli dari vault terpisah (hanya untuk notifikasi pribadi atau admin saat ada laporan)
-function getIdeaTrueAuthorId(idea: Idea): string | null {
-  if (idea.authorId) return idea.authorId;
-  const vault = readStorage<AnonymousVaultEntry[]>(STORAGE_KEYS.ANON_VAULT, []);
-  return vault.find((v) => v.ideaId === idea.id)?.authorId ?? null;
-}
-
-export function getReportsByWorkspace(workspaceId: string): ViolationReport[] {
-  return readStorage<ViolationReport[]>(STORAGE_KEYS.REPORTS, []).filter(
-    (r) => r.workspaceId === workspaceId
+// Laporan Pelanggaran & Brankas Private Authors (khusus Admin)
+export function subscribeWorkspaceReports(
+  workspaceId: string,
+  userId: string,
+  isManager: boolean,
+  onUpdate: (reports: ViolationReport[]) => void
+): () => void {
+  if (!db) {
+    onUpdate([]);
+    return () => {};
+  }
+  const col = collection(db, 'workspaces', workspaceId, 'reports');
+  const q = isManager ? col : query(col, where('reportedByUserId', '==', userId));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list: ViolationReport[] = snap.docs
+        .map((d) => {
+          const data = d.data();
+          return {
+            id: d.id,
+            workspaceId,
+            ideaId: String(data.ideaId || ''),
+            reportedByUserId: String(data.reportedByUserId || ''),
+            reportedByName: String(data.reportedByName || ''),
+            reason: String(data.reason || ''),
+            status: (data.status || 'terbuka') as 'terbuka' | 'ditinjau' | 'selesai',
+            identityRevealedByAdmin: data.identityRevealedByAdmin
+              ? String(data.identityRevealedByAdmin)
+              : undefined,
+            identityRevealedAt: data.identityRevealedAt
+              ? String(data.identityRevealedAt)
+              : undefined,
+            resolutionNote: data.resolutionNote ? String(data.resolutionNote) : undefined,
+            createdAt: String(data.createdAt || ''),
+          };
+        })
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+      onUpdate(list);
+    },
+    (err) => {
+      logFirestoreError(err, OperationType.LIST, `workspaces/${workspaceId}/reports`);
+    }
   );
 }
 
-export function submitViolationReport(params: {
+export async function submitViolationReport(params: {
   workspaceId: string;
   ideaId: string;
   reportedByUserId: string;
   reportedByName: string;
   reason: string;
-}): ViolationReport {
-  const reports = readStorage<ViolationReport[]>(STORAGE_KEYS.REPORTS, []);
-  const report: ViolationReport = {
-    id: generateId('rpt'),
+}): Promise<void> {
+  if (!db) return;
+  const rptId = generateId('rpt');
+  await setDoc(doc(db, 'workspaces', params.workspaceId, 'reports', rptId), {
     ...params,
     status: 'terbuka',
     createdAt: new Date().toISOString(),
-  };
-  writeStorage(STORAGE_KEYS.REPORTS, [report, ...reports]);
-  return report;
+  });
 }
 
-// HANYA boleh dipanggil Admin ketika ada laporan pelanggaran aktif pada ide tersebut
-export function revealAnonymousAuthorForReport(
-  reportId: string,
-  adminUsername: string
-): { username: string } | { error: string } {
-  const reports = readStorage<ViolationReport[]>(STORAGE_KEYS.REPORTS, []);
-  const idx = reports.findIndex((r) => r.id === reportId);
-  if (idx === -1) return { error: 'Laporan tidak ditemukan.' };
-  const report = reports[idx];
-
-  const vault = readStorage<AnonymousVaultEntry[]>(STORAGE_KEYS.ANON_VAULT, []);
-  const entry = vault.find((v) => v.ideaId === report.ideaId);
-  if (!entry) {
-    return { error: 'Ide ini tidak menggunakan mode anonim atau data vault tidak tersedia.' };
+export async function revealAnonymousAuthorForReport(
+  workspaceId: string,
+  report: ViolationReport,
+  adminDisplayName: string
+): Promise<{ authorName: string } | { error: string }> {
+  if (!db) return { error: 'Firebase belum dikonfigurasi.' };
+  try {
+    const vaultSnap = await getDoc(
+      doc(db, 'workspaces', workspaceId, 'private_authors', report.ideaId)
+    );
+    if (!vaultSnap.exists()) {
+      return { error: 'Data pengirim anonim tidak tersedia untuk kartu ide ini.' };
+    }
+    const vaultData = vaultSnap.data();
+    const authorName = String(
+      vaultData.authorName || vaultData.authorEmail || vaultData.authorUid || 'Tidak diketahui'
+    );
+    await updateDoc(doc(db, 'workspaces', workspaceId, 'reports', report.id), {
+      status: 'ditinjau',
+      identityRevealedByAdmin: adminDisplayName,
+      identityRevealedAt: new Date().toISOString(),
+    });
+    return { authorName };
+  } catch (err) {
+    logFirestoreError(err, OperationType.GET, `workspaces/${workspaceId}/private_authors/${report.ideaId}`);
+    return {
+      error: translateFirebaseError(
+        err,
+        'Hanya Admin ruang yang diizinkan membaca brankas identitas anonim.'
+      ),
+    };
   }
-
-  reports[idx] = {
-    ...report,
-    status: 'ditinjau',
-    identityRevealedByAdmin: adminUsername,
-    identityRevealedAt: new Date().toISOString(),
-  };
-  writeStorage(STORAGE_KEYS.REPORTS, reports);
-  return { username: entry.authorUsername };
 }
 
-export function resolveReport(reportId: string, note: string): void {
-  const reports = readStorage<ViolationReport[]>(STORAGE_KEYS.REPORTS, []);
-  const idx = reports.findIndex((r) => r.id === reportId);
-  if (idx === -1) return;
-  reports[idx] = {
-    ...reports[idx],
+export async function resolveReport(
+  workspaceId: string,
+  reportId: string,
+  note: string
+): Promise<void> {
+  if (!db) return;
+  await updateDoc(doc(db, 'workspaces', workspaceId, 'reports', reportId), {
     status: 'selesai',
     resolutionNote: note,
-  };
-  writeStorage(STORAGE_KEYS.REPORTS, reports);
+  });
 }
 
-// Refleksi Keberanian 1-5 setelah kirim ide
-export function saveReflection(params: {
+// Refleksi Kenyamanan
+export function subscribeUserReflections(
+  workspaceId: string,
+  userId: string,
+  onUpdate: (entries: ReflectionEntry[]) => void
+): () => void {
+  if (!db) {
+    onUpdate([]);
+    return () => {};
+  }
+  const q = query(
+    collection(db, 'workspaces', workspaceId, 'reflections'),
+    where('userId', '==', userId)
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list: ReflectionEntry[] = snap.docs.map((d) => {
+        const data = d.data();
+        return {
+          id: d.id,
+          workspaceId,
+          userId: String(data.userId || userId),
+          ideaId: String(data.ideaId || ''),
+          comfortScore: Number(data.comfortScore || 5),
+          safetyScore: Number(data.safetyScore || 5),
+          createdAt: String(data.createdAt || ''),
+        };
+      });
+      onUpdate(list);
+    },
+    (err) => {
+      logFirestoreError(err, OperationType.LIST, `workspaces/${workspaceId}/reflections`);
+    }
+  );
+}
+
+export async function saveReflection(params: {
   workspaceId: string;
   userId: string;
   ideaId: string;
   comfortScore: number;
   safetyScore: number;
-}): ReflectionEntry {
-  const all = readStorage<ReflectionEntry[]>(STORAGE_KEYS.REFLECTIONS, []);
-  const entry: ReflectionEntry = {
-    id: generateId('ref'),
+}): Promise<void> {
+  if (!db) return;
+  const refId = generateId('ref');
+  await setDoc(doc(db, 'workspaces', params.workspaceId, 'reflections', refId), {
     ...params,
     createdAt: new Date().toISOString(),
-  };
-  writeStorage(STORAGE_KEYS.REFLECTIONS, [entry, ...all]);
-  return entry;
+  });
 }
 
-export function getUserReflections(workspaceId: string, userId: string): ReflectionEntry[] {
-  return readStorage<ReflectionEntry[]>(STORAGE_KEYS.REFLECTIONS, []).filter(
-    (r) => r.workspaceId === workspaceId && r.userId === userId
+// Notifikasi
+export function subscribeUserNotifications(
+  workspaceId: string,
+  userId: string,
+  onUpdate: (list: AppNotification[]) => void
+): () => void {
+  if (!db) {
+    onUpdate([]);
+    return () => {};
+  }
+  const q = query(
+    collection(db, 'workspaces', workspaceId, 'notifications'),
+    where('userId', '==', userId)
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list: AppNotification[] = snap.docs
+        .map((d) => {
+          const data = d.data();
+          return {
+            id: d.id,
+            workspaceId,
+            userId: String(data.userId || userId),
+            title: String(data.title || ''),
+            message: String(data.message || ''),
+            type: (data.type || 'info') as 'info' | 'success' | 'warning',
+            linkTab: data.linkTab ? String(data.linkTab) : undefined,
+            linkId: data.linkId ? String(data.linkId) : undefined,
+            read: Boolean(data.read),
+            createdAt: String(data.createdAt || ''),
+          };
+        })
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+      onUpdate(list);
+    },
+    (err) => {
+      logFirestoreError(err, OperationType.LIST, `workspaces/${workspaceId}/notifications`);
+    }
   );
 }
 
-// Notifikasi dalam aplikasi
-export function getNotifications(workspaceId: string, userId: string): AppNotification[] {
-  return readStorage<AppNotification[]>(STORAGE_KEYS.NOTIFICATIONS, [])
-    .filter((n) => n.workspaceId === workspaceId && n.userId === userId)
-    .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
-}
-
-export function pushNotification(
+export async function pushNotification(
   params: Omit<AppNotification, 'id' | 'read' | 'createdAt'>
-): void {
-  const all = readStorage<AppNotification[]>(STORAGE_KEYS.NOTIFICATIONS, []);
-  const notif: AppNotification = {
-    id: generateId('ntf'),
-    ...params,
-    read: false,
-    createdAt: new Date().toISOString(),
-  };
-  writeStorage(STORAGE_KEYS.NOTIFICATIONS, [notif, ...all.slice(0, 99)]);
+): Promise<void> {
+  if (!db) return;
+  const id = generateId('ntf');
+  try {
+    await setDoc(doc(db, 'workspaces', params.workspaceId, 'notifications', id), {
+      ...params,
+      read: false,
+      createdAt: new Date().toISOString(),
+    });
+  } catch (err) {
+    logFirestoreError(err, OperationType.CREATE, `workspaces/${params.workspaceId}/notifications`);
+  }
 }
 
-export function markAllNotificationsRead(workspaceId: string, userId: string): void {
-  const all = readStorage<AppNotification[]>(STORAGE_KEYS.NOTIFICATIONS, []);
-  const updated = all.map((n) =>
-    n.workspaceId === workspaceId && n.userId === userId ? { ...n, read: true } : n
+export async function markAllNotificationsRead(workspaceId: string, userId: string): Promise<void> {
+  if (!db) return;
+  const q = query(
+    collection(db, 'workspaces', workspaceId, 'notifications'),
+    where('userId', '==', userId)
   );
-  writeStorage(STORAGE_KEYS.NOTIFICATIONS, updated);
+  const snap = await getDocs(q);
+  const batch = writeBatch(db);
+  snap.docs.forEach((d) => {
+    if (!d.data().read) {
+      batch.update(d.ref, { read: true });
+    }
+  });
+  await batch.commit();
 }
 
-// Lencana Apresiasi Keberanian Berkontribusi (bukan kompetisi ide "paling benar")
-export function computeUserBadges(workspaceId: string, userId: string): AppreciationBadge[] {
-  const myIdeas = getMyIdeas(workspaceId, userId);
-  const allIdeas = getIdeasByWorkspace(workspaceId);
-  const myAdditionsCount = allIdeas.reduce(
+export function computeUserBadges(
+  ideas: Idea[],
+  userId: string,
+  myIdeaIds: Set<string>
+): AppreciationBadge[] {
+  const myIdeas = getMyIdeasFromList(ideas, userId, myIdeaIds);
+  const myAdditionsCount = ideas.reduce(
     (acc, idea) => acc + idea.additions.filter((a) => a.authorId === userId).length,
     0
   );
   const myOralCount = myIdeas.filter((i) => i.wantOralDiscussion).length;
 
-  // Cek konsistensi minggu unik berkontribusi
   const weekBuckets = new Set<string>();
   myIdeas.forEach((idea) => {
     const d = new Date(idea.createdAt);
     const week = Math.floor(d.getTime() / (7 * 24 * 60 * 60 * 1000));
     weekBuckets.add(String(week));
   });
-  allIdeas.forEach((idea) => {
+  ideas.forEach((idea) => {
     idea.additions
       .filter((a) => a.authorId === userId)
       .forEach((a) => {

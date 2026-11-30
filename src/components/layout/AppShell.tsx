@@ -247,8 +247,8 @@ export function AppShell({
                   <p className="truncate text-sm font-bold text-slate-900 dark:text-white">
                     {user?.displayName || user?.username}
                   </p>
-                  <p className="truncate font-mono text-xs text-slate-500 dark:text-slate-400">
-                    @{user?.username}
+                  <p className="truncate text-xs text-slate-500 dark:text-slate-400">
+                    {user?.email || `@${user?.username}`}
                   </p>
                 </div>
                 <button

@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   AlertTriangle,
   ArrowLeft,
@@ -12,17 +12,16 @@ import {
   Trash2,
   Users,
 } from 'lucide-react';
+import { translateFirebaseError } from '../../services/authService';
 import {
   PROGRAM_TEMPLATES,
   ProgramTemplate,
   TrafficSignal,
   createEmptyProgram,
   getProgramHealthSignal,
-  getProgramsByWorkspace,
   getTaskHealthSignal,
   saveProgram,
 } from '../../services/monevService';
-import { getIdeasByWorkspace } from '../../services/ideaService';
 import { generateId } from '../../services/storageService';
 import {
   Idea,
@@ -41,10 +40,11 @@ import {
 interface ProgramManagerProps {
   workspace: Workspace;
   role: WorkspaceRole | null;
+  programs: Program[];
+  ideas: Idea[];
   initialProgramToCreateFromIdea?: Idea | null;
   onClearInitialIdea?: () => void;
   onSelectIdea: (idea: Idea) => void;
-  onRefresh: () => void;
 }
 
 function SignalTextBadge({ signal, label }: { signal: TrafficSignal; label: string }) {
@@ -71,13 +71,15 @@ function SignalTextBadge({ signal, label }: { signal: TrafficSignal; label: stri
 export function ProgramManager({
   workspace,
   role,
+  programs: allPrograms,
+  ideas: allIdeas,
   initialProgramToCreateFromIdea,
   onClearInitialIdea,
   onSelectIdea,
-  onRefresh,
 }: ProgramManagerProps) {
-  const programs = getProgramsByWorkspace(workspace.id, workspace.activePeriodId);
-  const allIdeas = getIdeasByWorkspace(workspace.id);
+  const programs = allPrograms.filter(
+    (p) => !workspace.activePeriodId || p.periodId === workspace.activePeriodId
+  );
 
   const [selectedProgram, setSelectedProgram] = useState<Program | null>(() => {
     if (initialProgramToCreateFromIdea) {
@@ -93,9 +95,26 @@ export function ProgramManager({
     return null;
   });
 
+  useEffect(() => {
+    if (initialProgramToCreateFromIdea) {
+      setSelectedProgram(
+        createEmptyProgram({
+          workspaceId: workspace.id,
+          periodId: workspace.activePeriodId,
+          bidangId: initialProgramToCreateFromIdea.bidangId,
+          linkedIdeaIds: [initialProgramToCreateFromIdea.id],
+          initialName: initialProgramToCreateFromIdea.title,
+          initialBackground: initialProgramToCreateFromIdea.content,
+        })
+      );
+    }
+  }, [initialProgramToCreateFromIdea, workspace.id, workspace.activePeriodId]);
+
   const [templatePickerOpen, setTemplatePickerOpen] = useState(false);
   const [statusFilter, setStatusFilter] = useState<'semua' | ProgramStatus>('semua');
   const [savedNotice, setSavedNotice] = useState('');
+  const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState('');
 
   // Form helpers inside Program Detail
   const [newTaskTitle, setNewTaskTitle] = useState('');
@@ -118,19 +137,27 @@ export function ProgramManager({
       template: tpl,
     });
     setTemplatePickerOpen(false);
+    setSaveError('');
     setSelectedProgram(fresh);
   }
 
-  function handleSaveProgram(e: React.FormEvent) {
+  async function handleSaveProgram(e: React.FormEvent) {
     e.preventDefault();
-    if (!selectedProgram) return;
+    if (!selectedProgram || saving) return;
     if (!selectedProgram.name.trim()) return;
-    const saved = saveProgram(selectedProgram);
-    setSelectedProgram(saved);
-    if (onClearInitialIdea) onClearInitialIdea();
-    setSavedNotice('Perubahan tersimpan!');
-    setTimeout(() => setSavedNotice(''), 2500);
-    onRefresh();
+    setSaving(true);
+    setSaveError('');
+    try {
+      const saved = await saveProgram(selectedProgram, allIdeas);
+      setSelectedProgram(saved);
+      if (onClearInitialIdea) onClearInitialIdea();
+      setSavedNotice('Perubahan tersimpan!');
+      setTimeout(() => setSavedNotice(''), 2500);
+    } catch (err) {
+      setSaveError(translateFirebaseError(err, 'Gagal menyimpan perubahan program ke Firestore.'));
+    } finally {
+      setSaving(false);
+    }
   }
 
   function handleUploadImageDoc(e: React.ChangeEvent<HTMLInputElement>) {
@@ -190,14 +217,21 @@ export function ProgramManager({
             {canEdit && (
               <button
                 type="submit"
-                className="inline-flex min-h-[44px] items-center gap-2 rounded-2xl bg-indigo-600 px-5 py-2 text-sm font-bold text-white hover:bg-indigo-700 cursor-pointer"
+                disabled={saving}
+                className="inline-flex min-h-[44px] items-center gap-2 rounded-2xl bg-indigo-600 px-5 py-2 text-sm font-bold text-white hover:bg-indigo-700 disabled:opacity-60 cursor-pointer"
               >
                 <Save className="h-4 w-4" />
-                Simpan {workspace.terms.programSingular}
+                {saving ? 'Menyimpan...' : `Simpan ${workspace.terms.programSingular}`}
               </button>
             )}
           </div>
         </div>
+
+        {saveError && (
+          <div className="rounded-2xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs font-bold text-rose-700 dark:border-rose-900 dark:bg-rose-950/30 dark:text-rose-300">
+            {saveError}
+          </div>
+        )}
 
         {/* Info Utama Program */}
         <section className="rounded-3xl border border-slate-200 bg-white p-6 shadow-sm dark:border-slate-800 dark:bg-slate-900 space-y-4">

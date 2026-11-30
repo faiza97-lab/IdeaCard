@@ -1,0 +1,199 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwnerUid(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    function memberPath(workspaceId, uid) {
+      return /databases/$(database)/documents/workspaces/$(workspaceId)/members/$(uid);
+    }
+
+    function isMember(workspaceId) {
+      return isSignedIn() && exists(memberPath(workspaceId, request.auth.uid));
+    }
+
+    function memberRole(workspaceId) {
+      return get(memberPath(workspaceId, request.auth.uid)).data.role;
+    }
+
+    function isAdmin(workspaceId) {
+      return isMember(workspaceId) && memberRole(workspaceId) == 'admin';
+    }
+
+    function isManager(workspaceId) {
+      return isMember(workspaceId) && memberRole(workspaceId) in ['admin', 'pengelola'];
+    }
+
+    function isCreatorAfter(workspaceId) {
+      return isSignedIn()
+        && getAfter(/databases/$(database)/documents/workspaces/$(workspaceId)).data.ownerUid == request.auth.uid;
+    }
+
+    // Profil pengguna & indeks ruang/ide pribadi
+    match /users/{uid} {
+      allow read, create, update: if isOwnerUid(uid);
+      allow delete: if false;
+
+      match /workspaces/{workspaceId} {
+        allow read, write: if isOwnerUid(uid);
+      }
+
+      match /myIdeas/{ideaId} {
+        allow read, write: if isOwnerUid(uid);
+      }
+    }
+
+    // Indeks cepat kode gabung ruang (huruf kapital, unik)
+    match /joinCodes/{code} {
+      allow get: if isSignedIn();
+      allow list: if false;
+      allow create: if isSignedIn()
+        && request.resource.data.workspaceId is string
+        && (isCreatorAfter(request.resource.data.workspaceId) || isAdmin(request.resource.data.workspaceId));
+      allow update, delete: if isSignedIn() && isAdmin(resource.data.workspaceId);
+    }
+
+    // Ruang kerja (workspace) beserta subkoleksi
+    match /workspaces/{workspaceId} {
+      allow get, list: if isMember(workspaceId);
+      allow create: if isSignedIn() && request.resource.data.ownerUid == request.auth.uid;
+      allow update: if isAdmin(workspaceId)
+        || (isManager(workspaceId) && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['ownerUid', 'joinCode']));
+      allow delete: if isAdmin(workspaceId);
+
+      // Anggota ruang
+      match /members/{uid} {
+        allow read: if isMember(workspaceId);
+        allow create: if isSignedIn() && (
+          (isOwnerUid(uid) && request.resource.data.role == 'admin' && isCreatorAfter(workspaceId))
+          || (isOwnerUid(uid) && request.resource.data.role == 'anggota' && exists(/databases/$(database)/documents/workspaces/$(workspaceId)))
+          || isAdmin(workspaceId)
+        );
+        allow update: if isAdmin(workspaceId)
+          || (isOwnerUid(uid) && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['displayName', 'photoURL']));
+        allow delete: if isAdmin(workspaceId) || isOwnerUid(uid);
+      }
+
+      // Bidang / Divisi / Sekbid
+      match /divisions/{divisionId} {
+        allow read: if isMember(workspaceId);
+        allow create: if isManager(workspaceId) || isCreatorAfter(workspaceId);
+        allow update, delete: if isManager(workspaceId);
+      }
+
+      // Kategori ide
+      match /categories/{categoryId} {
+        allow read: if isMember(workspaceId);
+        allow create: if isManager(workspaceId) || isCreatorAfter(workspaceId);
+        allow update, delete: if isManager(workspaceId);
+      }
+
+      // Kartu ide (Dashboard publik hanya membaca ide berstatus disetujui; admin/pengelola membaca seluruh antrean)
+      match /ideas/{ideaId} {
+        allow get: if isManager(workspaceId)
+          || (isMember(workspaceId) && (
+            resource.data.moderationStatus == 'disetujui'
+            || resource.data.authorUid == request.auth.uid
+            || exists(/databases/$(database)/documents/users/$(request.auth.uid)/myIdeas/$(ideaId))
+          ));
+        allow list: if isManager(workspaceId)
+          || (isMember(workspaceId) && (
+            resource.data.moderationStatus == 'disetujui'
+            || resource.data.authorUid == request.auth.uid
+          ));
+        allow create: if isMember(workspaceId) && (
+          (request.resource.data.isAnonymous == true && request.resource.data.authorUid == null)
+          || (request.resource.data.isAnonymous == false && request.resource.data.authorUid == request.auth.uid)
+        );
+        allow update: if isManager(workspaceId)
+          || (isMember(workspaceId) && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['votes', 'updatedAt']));
+        allow delete: if isAdmin(workspaceId);
+
+        // Tambahan Ide (brainwriting)
+        match /developments/{devId} {
+          allow read: if isMember(workspaceId);
+          allow create: if isMember(workspaceId);
+          allow update, delete: if isManager(workspaceId);
+        }
+
+        // Komentar / catatan pembina
+        match /comments/{commentId} {
+          allow read: if isManager(workspaceId)
+            || (isMember(workspaceId) && (
+              resource.data.moderationStatus == 'disetujui'
+              || resource.data.authorId == request.auth.uid
+            ));
+          allow create: if isMember(workspaceId) && request.resource.data.authorId == request.auth.uid;
+          allow update, delete: if isManager(workspaceId);
+        }
+      }
+
+      // Brankas penulis ide anonim — HANYA dapat dibaca admin ruang
+      match /private_authors/{ideaId} {
+        allow read: if isAdmin(workspaceId);
+        allow create: if isMember(workspaceId) && request.resource.data.authorUid == request.auth.uid;
+        allow update, delete: if false;
+      }
+
+      // Program & Monev
+      match /programs/{programId} {
+        allow read: if isMember(workspaceId);
+        allow create, update, delete: if isManager(workspaceId);
+
+        match /tasks/{taskId} {
+          allow read: if isMember(workspaceId);
+          allow create, update, delete: if isManager(workspaceId);
+        }
+
+        match /evaluations/{evalId} {
+          allow read: if isMember(workspaceId);
+          allow create, update, delete: if isManager(workspaceId);
+        }
+      }
+
+      // Catatan Monev Bulanan
+      match /monthlyNotes/{noteId} {
+        allow read: if isMember(workspaceId);
+        allow create, update, delete: if isManager(workspaceId);
+      }
+
+      // Laporan pelanggaran
+      match /reports/{reportId} {
+        allow read: if isManager(workspaceId)
+          || (isMember(workspaceId) && resource.data.reportedByUserId == request.auth.uid);
+        allow create: if isMember(workspaceId) && request.resource.data.reportedByUserId == request.auth.uid;
+        allow update: if isManager(workspaceId);
+        allow delete: if isAdmin(workspaceId);
+      }
+
+      // Refleksi rasa aman anggota
+      match /reflections/{reflectionId} {
+        allow read: if isMember(workspaceId)
+          && (resource.data.userId == request.auth.uid || isAdmin(workspaceId));
+        allow create: if isMember(workspaceId) && request.resource.data.userId == request.auth.uid;
+        allow update, delete: if false;
+      }
+
+      // Notifikasi dalam ruang
+      match /notifications/{notifId} {
+        allow read: if isMember(workspaceId) && resource.data.userId == request.auth.uid;
+        allow create: if isMember(workspaceId);
+        allow update, delete: if isMember(workspaceId) && resource.data.userId == request.auth.uid;
+      }
+
+      // Usulan bidang baru oleh pengelola
+      match /bidangProposals/{proposalId} {
+        allow read: if isManager(workspaceId)
+          || (isMember(workspaceId) && resource.data.proposedByUserId == request.auth.uid);
+        allow create: if isMember(workspaceId) && request.resource.data.proposedByUserId == request.auth.uid;
+        allow update: if isAdmin(workspaceId);
+        allow delete: if isAdmin(workspaceId);
+      }
+    }
+  }
+}

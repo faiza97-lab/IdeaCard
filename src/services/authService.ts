@@ -1,21 +1,34 @@
-import { User } from '../types/ideacard';
 import {
-  STORAGE_KEYS,
-  generateId,
-  generateSalt,
-  hashSecret,
-  hydrateFromServer,
-  mapUsernameToInternalEmail,
-  readStorage,
-  removeStorage,
-  writeStorage,
-} from './storageService';
+  User as FirebaseUser,
+  createUserWithEmailAndPassword,
+  onAuthStateChanged,
+  sendPasswordResetEmail,
+  signInWithEmailAndPassword,
+  signInWithPopup,
+  signOut,
+  updateProfile,
+} from 'firebase/auth';
+import {
+  collection,
+  doc,
+  getDoc,
+  getDocs,
+  onSnapshot,
+  setDoc,
+  updateDoc,
+} from 'firebase/firestore';
+import {
+  OperationType,
+  auth,
+  db,
+  googleProvider,
+  isFirebaseConfigured,
+  logFirestoreError,
+  translateFirebaseError,
+} from '../firebase';
+import { User } from '../types/ideacard';
 
-export interface SessionState {
-  userId: string | null;
-  isGuest: boolean;
-  activeWorkspaceId: string | null;
-}
+export { isFirebaseConfigured, translateFirebaseError };
 
 export interface PasswordStrength {
   score: 0 | 1 | 2 | 3 | 4;
@@ -48,184 +61,236 @@ export function evaluatePasswordStrength(password: string): PasswordStrength {
   return { score: 4, label: 'Sangat Kuat', hint: 'Kombinasi kata sandi sangat aman.' };
 }
 
-export function generateRecoveryCode(): string {
-  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-  const part = (len: number) =>
-    Array.from({ length: len }, () => chars[Math.floor(Math.random() * chars.length)]).join('');
-  return `IC-${part(4)}-${part(4)}`;
+function mapFirebaseToAppUser(
+  fbUser: FirebaseUser,
+  profileData?: Record<string, unknown>
+): User {
+  const email = fbUser.email || String(profileData?.email || '');
+  const fallbackName = email ? email.split('@')[0] : 'Pengguna IdeaCard';
+  const displayName =
+    String(profileData?.displayName || fbUser.displayName || fallbackName).trim() || fallbackName;
+  const photoURL = String(profileData?.photoURL || fbUser.photoURL || '');
+  const createdAt = String(profileData?.createdAt || new Date().toISOString());
+  const username = email ? email.split('@')[0] : fbUser.uid.slice(0, 8);
+
+  return {
+    id: fbUser.uid,
+    username,
+    email,
+    displayName,
+    photoURL: photoURL || undefined,
+    createdAt,
+  };
 }
 
-export function getUsers(): User[] {
-  return readStorage<User[]>(STORAGE_KEYS.USERS, []);
+export async function ensureUserProfile(
+  fbUser: FirebaseUser,
+  overrideDisplayName?: string
+): Promise<User> {
+  if (!db) {
+    throw new Error('Firebase belum dikonfigurasi.');
+  }
+  const userRef = doc(db, 'users', fbUser.uid);
+  try {
+    const snap = await getDoc(userRef);
+    if (!snap.exists()) {
+      const email = fbUser.email || '';
+      const fallbackName = email ? email.split('@')[0] : 'Pengguna IdeaCard';
+      const displayName =
+        (overrideDisplayName || fbUser.displayName || fallbackName).trim() || fallbackName;
+      const now = new Date().toISOString();
+      const payload = {
+        displayName,
+        email,
+        photoURL: fbUser.photoURL || '',
+        createdAt: now,
+      };
+      await setDoc(userRef, payload);
+      return mapFirebaseToAppUser(fbUser, payload);
+    }
+    return mapFirebaseToAppUser(fbUser, snap.data() as Record<string, unknown>);
+  } catch (err) {
+    logFirestoreError(err, OperationType.WRITE, `users/${fbUser.uid}`);
+    throw err;
+  }
 }
 
-export function getUserById(userId: string): User | undefined {
-  return getUsers().find((u) => u.id === userId);
+export function subscribeToAuthState(
+  onUserChange: (user: User | null) => void,
+  onError?: (message: string) => void
+): () => void {
+  if (!isFirebaseConfigured || !auth || !db) {
+    onUserChange(null);
+    return () => {};
+  }
+
+  let unsubProfile: (() => void) | null = null;
+
+  const unsubAuth = onAuthStateChanged(
+    auth,
+    async (fbUser) => {
+      if (unsubProfile) {
+        unsubProfile();
+        unsubProfile = null;
+      }
+
+      if (!fbUser) {
+        onUserChange(null);
+        return;
+      }
+
+      try {
+        const initialUser = await ensureUserProfile(fbUser);
+        onUserChange(initialUser);
+
+        if (db) {
+          unsubProfile = onSnapshot(
+            doc(db, 'users', fbUser.uid),
+            (snap) => {
+              if (snap.exists()) {
+                onUserChange(mapFirebaseToAppUser(fbUser, snap.data() as Record<string, unknown>));
+              }
+            },
+            (err) => {
+              logFirestoreError(err, OperationType.GET, `users/${fbUser.uid}`);
+            }
+          );
+        }
+      } catch (err) {
+        onError?.(translateFirebaseError(err, 'Gagal memuat profil pengguna.'));
+        onUserChange(null);
+      }
+    },
+    (err) => {
+      onError?.(translateFirebaseError(err, 'Sesi autentikasi terganggu.'));
+      onUserChange(null);
+    }
+  );
+
+  return () => {
+    if (unsubProfile) unsubProfile();
+    unsubAuth();
+  };
 }
 
-export function getSession(): SessionState {
-  return readStorage<SessionState>(STORAGE_KEYS.SESSION, {
-    userId: null,
-    isGuest: false,
-    activeWorkspaceId: null,
-  });
+export async function signInWithGoogle(): Promise<{ user: User } | { error: string }> {
+  if (!isFirebaseConfigured || !auth || !googleProvider) {
+    return {
+      error: 'Konfigurasi Firebase belum lengkap. Tambahkan variabel VITE_FIREBASE_* terlebih dahulu.',
+    };
+  }
+  try {
+    const cred = await signInWithPopup(auth, googleProvider);
+    const user = await ensureUserProfile(cred.user);
+    return { user };
+  } catch (err) {
+    return { error: translateFirebaseError(err, 'Gagal masuk dengan Google.') };
+  }
 }
 
-export function setSession(session: SessionState): void {
-  writeStorage(STORAGE_KEYS.SESSION, session);
+export async function signInWithEmail(params: {
+  email: string;
+  password: string;
+}): Promise<{ user: User } | { error: string }> {
+  if (!isFirebaseConfigured || !auth) {
+    return {
+      error: 'Konfigurasi Firebase belum lengkap. Tambahkan variabel VITE_FIREBASE_* terlebih dahulu.',
+    };
+  }
+  try {
+    const cred = await signInWithEmailAndPassword(auth, params.email.trim(), params.password);
+    const user = await ensureUserProfile(cred.user);
+    return { user };
+  } catch (err) {
+    return { error: translateFirebaseError(err, 'Gagal masuk dengan email dan password.') };
+  }
 }
 
-export function clearSession(): void {
-  removeStorage(STORAGE_KEYS.SESSION);
-}
-
-export async function registerUser(params: {
-  username: string;
+export async function registerWithEmail(params: {
+  email: string;
   password: string;
   displayName?: string;
-}): Promise<{ user: User; recoveryCode: string } | { error: string }> {
-  const cleanUsername = params.username.trim().toLowerCase();
-  if (!/^[a-z0-9._-]{3,24}$/.test(cleanUsername)) {
+}): Promise<{ user: User } | { error: string }> {
+  if (!isFirebaseConfigured || !auth) {
     return {
-      error: 'Username harus 3–24 karakter dan hanya berisi huruf kecil, angka, titik, atau garis bawah.',
+      error: 'Konfigurasi Firebase belum lengkap. Tambahkan variabel VITE_FIREBASE_* terlebih dahulu.',
     };
   }
   if (params.password.length < 8) {
     return { error: 'Password minimal 8 karakter.' };
   }
-
-  await hydrateFromServer();
-
-  const users = getUsers();
-  if (users.some((u) => u.username.toLowerCase() === cleanUsername)) {
-    return { error: 'Username sudah digunakan. Silakan pilih username lain.' };
+  try {
+    const cred = await createUserWithEmailAndPassword(auth, params.email.trim(), params.password);
+    const cleanName = params.displayName?.trim();
+    if (cleanName) {
+      await updateProfile(cred.user, { displayName: cleanName });
+    }
+    const user = await ensureUserProfile(cred.user, cleanName);
+    return { user };
+  } catch (err) {
+    return { error: translateFirebaseError(err, 'Gagal mendaftarkan akun baru.') };
   }
-
-  const salt = generateSalt();
-  const passwordHash = await hashSecret(params.password, salt);
-  const recoveryCode = generateRecoveryCode();
-  const recoveryCodeHash = await hashSecret(recoveryCode.toUpperCase(), salt);
-
-  const newUser: User = {
-    id: generateId('usr'),
-    username: cleanUsername,
-    displayName: params.displayName?.trim() || cleanUsername,
-    passwordHash,
-    passwordSalt: salt,
-    recoveryCodeHash,
-    internalAuthEmail: mapUsernameToInternalEmail(cleanUsername),
-    createdAt: new Date().toISOString(),
-  };
-
-  writeStorage(STORAGE_KEYS.USERS, [...users, newUser]);
-  setSession({ userId: newUser.id, isGuest: false, activeWorkspaceId: null });
-
-  return { user: newUser, recoveryCode };
 }
 
-export async function loginUser(params: {
-  username: string;
-  password: string;
-}): Promise<{ user: User } | { error: string }> {
-  await hydrateFromServer();
-
-  const cleanUsername = params.username.trim().toLowerCase();
-  const users = getUsers();
-  const user = users.find((u) => u.username.toLowerCase() === cleanUsername);
-
-  if (!user) {
-    return { error: 'Username tidak ditemukan. Periksa kembali atau buat akun baru.' };
+export async function sendPasswordReset(email: string): Promise<{ ok: true } | { error: string }> {
+  if (!isFirebaseConfigured || !auth) {
+    return {
+      error: 'Konfigurasi Firebase belum lengkap. Tambahkan variabel VITE_FIREBASE_* terlebih dahulu.',
+    };
   }
-
-  const candidateHash = await hashSecret(params.password, user.passwordSalt);
-  if (candidateHash !== user.passwordHash) {
-    return { error: 'Password salah. Gunakan kode pemulihan atau hubungi admin ruang untuk reset.' };
+  if (!email.trim()) {
+    return { error: 'Masukkan alamat email yang terdaftar terlebih dahulu.' };
   }
-
-  const currentSession = getSession();
-  setSession({
-    userId: user.id,
-    isGuest: false,
-    activeWorkspaceId: currentSession.activeWorkspaceId,
-  });
-  return { user };
+  try {
+    await sendPasswordResetEmail(auth, email.trim());
+    return { ok: true };
+  } catch (err) {
+    return { error: translateFirebaseError(err, 'Gagal mengirim tautan reset password.') };
+  }
 }
 
-export async function resetPasswordWithRecoveryCode(params: {
-  username: string;
-  recoveryCode: string;
-  newPassword: string;
-}): Promise<{ ok: true } | { error: string }> {
-  const cleanUsername = params.username.trim().toLowerCase();
-  if (params.newPassword.length < 8) {
-    return { error: 'Password baru minimal 8 karakter.' };
+export async function updateUserDisplayName(
+  uid: string,
+  newDisplayName: string
+): Promise<{ displayName: string } | { error: string }> {
+  if (!db || !auth) {
+    return { error: 'Firebase belum dikonfigurasi.' };
   }
-
-  await hydrateFromServer();
-
-  const users = getUsers();
-  const idx = users.findIndex((u) => u.username.toLowerCase() === cleanUsername);
-  if (idx === -1) {
-    return { error: 'Username tidak ditemukan.' };
+  const clean = newDisplayName.trim();
+  if (clean.length < 2) {
+    return { error: 'Nama tampilan minimal 2 karakter.' };
   }
+  try {
+    if (auth.currentUser && auth.currentUser.uid === uid) {
+      await updateProfile(auth.currentUser, { displayName: clean });
+    }
+    await updateDoc(doc(db, 'users', uid), { displayName: clean });
 
-  const user = users[idx];
-  const candidateRecoveryHash = await hashSecret(
-    params.recoveryCode.trim().toUpperCase(),
-    user.passwordSalt
-  );
-  if (candidateRecoveryHash !== user.recoveryCodeHash) {
-    return { error: 'Kode pemulihan tidak cocok.' };
+    // Sinkronkan nama tampilan di seluruh keanggotaan ruang pengguna
+    const wsIndexSnap = await getDocs(collection(db, 'users', uid, 'workspaces'));
+    await Promise.all(
+      wsIndexSnap.docs.map(async (wsDoc) => {
+        try {
+          await updateDoc(doc(db!, 'workspaces', wsDoc.id, 'members', uid), {
+            displayName: clean,
+          });
+        } catch {
+          // Abaikan jika sudah keluar dari ruang
+        }
+      })
+    );
+    return { displayName: clean };
+  } catch (err) {
+    logFirestoreError(err, OperationType.UPDATE, `users/${uid}`);
+    return { error: translateFirebaseError(err, 'Gagal memperbarui nama tampilan.') };
   }
-
-  const newSalt = generateSalt();
-  const newPasswordHash = await hashSecret(params.newPassword, newSalt);
-  const newRecoveryHash = await hashSecret(params.recoveryCode.trim().toUpperCase(), newSalt);
-
-  users[idx] = {
-    ...user,
-    passwordSalt: newSalt,
-    passwordHash: newPasswordHash,
-    recoveryCodeHash: newRecoveryHash,
-    mustChangePassword: false,
-  };
-  writeStorage(STORAGE_KEYS.USERS, users);
-  return { ok: true };
 }
 
-// Reset password oleh Admin Ruang untuk anggota yang lupa kode pemulihan
-export async function adminResetMemberPassword(
-  targetUserId: string
-): Promise<{ tempPassword: string } | { error: string }> {
-  await hydrateFromServer();
-  const users = getUsers();
-  const idx = users.findIndex((u) => u.id === targetUserId);
-  if (idx === -1) {
-    return { error: 'Akun anggota tidak ditemukan.' };
+export async function signOutUser(): Promise<void> {
+  if (!auth) return;
+  try {
+    await signOut(auth);
+  } catch (err) {
+    console.error('Gagal keluar akun:', err);
   }
-
-  const tempPassword = `Idea${Math.random().toString(36).slice(2, 8)}!`;
-  const newSalt = generateSalt();
-  const newHash = await hashSecret(tempPassword, newSalt);
-
-  users[idx] = {
-    ...users[idx],
-    passwordSalt: newSalt,
-    passwordHash: newHash,
-    mustChangePassword: true,
-  };
-  writeStorage(STORAGE_KEYS.USERS, users);
-  return { tempPassword };
-}
-
-export function enterGuestMode(sampleWorkspaceId: string): void {
-  setSession({
-    userId: null,
-    isGuest: true,
-    activeWorkspaceId: sampleWorkspaceId,
-  });
-}
-
-export function logoutUser(): void {
-  clearSession();
 }

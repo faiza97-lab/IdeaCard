@@ -138,18 +138,18 @@ export function LandingPage({
             <div className="flex flex-wrap items-center gap-3 pt-1">
               <button
                 type="button"
-                onClick={() => onGoAuth('register')}
+                onClick={() => onGoAuth('login')}
                 className="inline-flex min-h-[48px] items-center gap-2 rounded-2xl bg-indigo-600 px-6 py-3 text-sm font-bold text-white shadow-sm hover:bg-indigo-700 active:scale-[0.99] transition-all cursor-pointer whitespace-nowrap"
               >
-                Buat Akun Baru
+                Masuk dengan Google / Email
                 <ArrowRight className="h-4 w-4" />
               </button>
               <button
                 type="button"
-                onClick={() => onGoAuth('login')}
+                onClick={() => onGoAuth('register')}
                 className="inline-flex min-h-[48px] items-center gap-2 rounded-2xl border border-slate-300 bg-white px-5 py-3 text-sm font-bold text-slate-800 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer whitespace-nowrap"
               >
-                Masuk ke Ruang
+                Buat Akun Email
               </button>
               <button
                 type="button"
@@ -162,11 +162,11 @@ export function LandingPage({
             </div>
 
             <div className="flex flex-wrap items-center gap-x-5 gap-y-2 pt-2 text-xs font-semibold text-slate-500 dark:text-slate-400">
-              <span>Tanpa email &amp; tanpa nomor HP</span>
+              <span>Masuk cepat dengan Google atau Email</span>
               <span aria-hidden="true">·</span>
               <span>Mode anonim + filter moderasi</span>
               <span aria-hidden="true">·</span>
-              <span>Siap pakai untuk kelompok apa pun</span>
+              <span>Real-time antar akun &amp; perangkat</span>
             </div>
           </div>
 
@@ -330,8 +330,8 @@ export function LandingPage({
                       Satu Akun untuk Banyak Ruang
                     </h4>
                     <p className="mt-1 text-xs leading-relaxed text-slate-600 dark:text-slate-400">
-                      Cukup buat satu akun tanpa email. Kamu bisa bergabung ke ruang Kelas, OSIS,
-                      ekstrakurikuler, maupun organisasi lain sekaligus.
+                      Cukup masuk dengan satu akun Google atau Email. Kamu bisa bergabung ke ruang
+                      Kelas, OSIS, ekstrakurikuler, maupun organisasi lain secara real-time.
                     </p>
                   </div>
                 </div>

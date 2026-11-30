@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { motion } from 'motion/react';
 import {
   Area,
@@ -22,10 +22,9 @@ import {
   MessageSquarePlus,
   Search,
 } from 'lucide-react';
-import { getPublicIdeas, toggleVoteIdea } from '../../services/ideaService';
-import { getProgramsByWorkspace } from '../../services/monevService';
+import { getPublicIdeasFromList, toggleVoteIdea } from '../../services/ideaService';
 import { buildWorkspaceInviteLink, updateWorkspace } from '../../services/workspaceService';
-import { Idea, User, Workspace, WorkspaceRole } from '../../types/ideacard';
+import { Idea, Program, User, Workspace, WorkspaceRole } from '../../types/ideacard';
 import {
   BIDANG_COLOR_MAP,
   formatDateId,
@@ -38,9 +37,10 @@ interface PublicDashboardProps {
   user: User | null;
   role: WorkspaceRole | null;
   isGuest: boolean;
+  ideas: Idea[];
+  programs: Program[];
   onWorkspaceUpdated: (ws: Workspace) => void;
   onSelectIdea: (idea: Idea) => void;
-  onRefresh: () => void;
 }
 
 export function PublicDashboard({
@@ -48,9 +48,10 @@ export function PublicDashboard({
   user,
   role,
   isGuest,
+  ideas,
+  programs: allPrograms,
   onWorkspaceUpdated,
   onSelectIdea,
-  onRefresh,
 }: PublicDashboardProps) {
   const [selectedPeriodId, setSelectedPeriodId] = useState(workspace.activePeriodId);
   const [filterBidang, setFilterBidang] = useState('semua');
@@ -61,8 +62,18 @@ export function PublicDashboard({
   const [groupBy, setGroupBy] = useState<'tema' | 'bidang'>('tema');
   const [copiedLink, setCopiedLink] = useState(false);
 
-  const publicIdeas = getPublicIdeas(workspace.id, selectedPeriodId);
-  const programs = getProgramsByWorkspace(workspace.id, selectedPeriodId);
+  useEffect(() => {
+    setSelectedPeriodId(workspace.activePeriodId);
+  }, [workspace.id, workspace.activePeriodId]);
+
+  const publicIdeas = useMemo(
+    () => getPublicIdeasFromList(ideas, selectedPeriodId),
+    [ideas, selectedPeriodId]
+  );
+  const programs = useMemo(
+    () => allPrograms.filter((p) => !selectedPeriodId || p.periodId === selectedPeriodId),
+    [allPrograms, selectedPeriodId]
+  );
 
   const availableMonths = useMemo(() => {
     const months = new Set(publicIdeas.map((i) => i.createdAt.slice(0, 7)));
@@ -131,18 +142,26 @@ export function PublicDashboard({
     return Array.from(groups.entries());
   }, [filteredIdeas, groupBy, workspace.bidangList]);
 
-  function handleVote(e: React.MouseEvent, ideaId: string) {
+  async function handleVote(e: React.MouseEvent, idea: Idea) {
     e.stopPropagation();
     if (!user || isGuest) return;
-    toggleVoteIdea(ideaId, user.id);
-    onRefresh();
+    const hasVoted = idea.votes.includes(user.id);
+    try {
+      await toggleVoteIdea(workspace.id, idea.id, user.id, hasVoted);
+    } catch (err) {
+      console.error('Gagal mengirim dukungan:', err);
+    }
   }
 
-  function handleTogglePublicLink() {
+  async function handleTogglePublicLink() {
     if (role !== 'admin') return;
     const updated = { ...workspace, isPublicLinkEnabled: !workspace.isPublicLinkEnabled };
-    updateWorkspace(updated);
-    onWorkspaceUpdated(updated);
+    try {
+      await updateWorkspace(updated, { syncDivisions: false, currentUserUid: user?.id });
+      onWorkspaceUpdated(updated);
+    } catch (err) {
+      console.error('Gagal memperbarui visibilitas tautan:', err);
+    }
   }
 
   function handleCopyPublicLink() {
@@ -549,7 +568,7 @@ export function PublicDashboard({
                               whileTap={{ scale: 0.9 }}
                               type="button"
                               disabled={isGuest}
-                              onClick={(e) => handleVote(e, idea.id)}
+                              onClick={(e) => handleVote(e, idea)}
                               className={`inline-flex min-h-[32px] items-center gap-1 rounded-xl px-2.5 py-1 text-xs font-bold transition-colors cursor-pointer disabled:opacity-70 ${
                                 hasVoted
                                   ? 'bg-rose-600 text-white'

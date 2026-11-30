@@ -1,4 +1,23 @@
 import {
+  collection,
+  deleteDoc,
+  doc,
+  getDoc,
+  getDocs,
+  onSnapshot,
+  runTransaction,
+  setDoc,
+  updateDoc,
+  writeBatch,
+} from 'firebase/firestore';
+import {
+  OperationType,
+  db,
+  generateId,
+  logFirestoreError,
+  translateFirebaseError,
+} from '../firebase';
+import {
   AccentTheme,
   Bidang,
   BidangColor,
@@ -6,23 +25,13 @@ import {
   IdeaStatus,
   Period,
   User,
+  UserWorkspaceSummary,
   Workspace,
   WorkspaceMember,
   WorkspaceRole,
   WorkspaceTemplateId,
   WorkspaceTerms,
 } from '../types/ideacard';
-import {
-  STORAGE_KEYS,
-  encodeInvitePayload,
-  extractInviteFromText,
-  generateId,
-  hydrateFromServer,
-  normalizeJoinCode,
-  readStorage,
-  stripHyphens,
-  writeStorage,
-} from './storageService';
 
 export interface WorkspaceTemplate {
   id: WorkspaceTemplateId;
@@ -193,16 +202,39 @@ export const WORKSPACE_TEMPLATES: WorkspaceTemplate[] = [
   },
 ];
 
-export function getWorkspaces(): Workspace[] {
-  return readStorage<Workspace[]>(STORAGE_KEYS.WORKSPACES, []);
+const JOIN_CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+
+function generateRandomJoinCode(length = 7): string {
+  return Array.from(
+    { length },
+    () => JOIN_CODE_CHARS[Math.floor(Math.random() * JOIN_CODE_CHARS.length)]
+  ).join('');
 }
 
-export function getWorkspaceById(workspaceId: string): Workspace | undefined {
-  return getWorkspaces().find((w) => w.id === workspaceId);
+export function normalizeJoinCode(raw: string): string {
+  let value = raw.trim();
+  try {
+    if (value.includes('http://') || value.includes('https://') || value.includes('?')) {
+      const urlCandidate = value.startsWith('http')
+        ? value
+        : `https://example.com/${value.replace(/^\/+/, '')}`;
+      const parsed = new URL(urlCandidate);
+      const fromQuery =
+        parsed.searchParams.get('kode') ||
+        parsed.searchParams.get('ruang') ||
+        parsed.searchParams.get('gabung');
+      if (fromQuery) value = fromQuery;
+    }
+  } catch {
+    // Abaikan jika bukan URL
+  }
+  value = value.replace(/^kode(\s+gabung|\s+ruang)?\s*[:=]\s*/i, '');
+  return value.replace(/[^A-Za-z0-9]/g, '').toUpperCase();
 }
 
-export function getUserWorkspaces(userId: string): Workspace[] {
-  return getWorkspaces().filter((w) => w.members.some((m) => m.userId === userId));
+export function buildWorkspaceInviteLink(workspace: Workspace): string {
+  const origin = typeof window !== 'undefined' ? window.location.origin : '';
+  return `${origin}/?kode=${encodeURIComponent(workspace.joinCode)}`;
 }
 
 export function getMemberRole(workspace: Workspace, userId: string | null): WorkspaceRole | null {
@@ -210,26 +242,284 @@ export function getMemberRole(workspace: Workspace, userId: string | null): Work
   return workspace.members.find((m) => m.userId === userId)?.role ?? null;
 }
 
-export function createWorkspace(params: {
+function hydrateWorkspaceFromParts(
+  wsId: string,
+  wsData: Record<string, unknown>,
+  members: WorkspaceMember[],
+  divisions: Bidang[],
+  categories: string[]
+): Workspace {
+  const fallbackTpl = WORKSPACE_TEMPLATES[6];
+  const terms = (wsData.terminology || wsData.terms || fallbackTpl.terms) as WorkspaceTerms;
+  const themeColor = (wsData.themeColor || wsData.accentTheme || 'indigo') as AccentTheme;
+  const activePrompt = String(
+    wsData.activeQuestion ?? wsData.activePrompt ?? fallbackTpl.defaultPrompt
+  );
+  const visibility = String(wsData.visibility || (wsData.isPublicLinkEnabled === false ? 'privat' : 'publik'));
+  const periods = Array.isArray(wsData.periods) ? (wsData.periods as Period[]) : [];
+  const activePeriodId = String(wsData.activePeriodId || periods[0]?.id || 'prd_default');
+  const statuses = Array.isArray(wsData.statuses)
+    ? (wsData.statuses as IdeaStatus[])
+    : [...DEFAULT_STATUSES];
+
+  return {
+    id: wsId,
+    name: String(wsData.name || 'Ruang Tanpa Nama'),
+    description: String(wsData.description || ''),
+    joinCode: String(wsData.joinCode || ''),
+    ownerUid: String(wsData.ownerUid || ''),
+    templateId: (wsData.template || wsData.templateId || 'kosong') as WorkspaceTemplateId,
+    accentTheme: themeColor,
+    isPublicLinkEnabled: visibility !== 'privat',
+    activePrompt,
+    terms,
+    bidangList: divisions.length > 0 ? divisions : [{ id: 'bdg_umum', name: 'Umum', color: 'purple', icon: 'Layers', picName: 'Koordinator' }],
+    categories: categories.length > 0 ? categories : ['Pertanyaan', 'Solusi', 'Pendapat'],
+    statuses,
+    periods,
+    activePeriodId,
+    members,
+    createdAt: String(wsData.createdAt || new Date().toISOString()),
+  };
+}
+
+export async function fetchWorkspaceFull(workspaceId: string): Promise<Workspace | null> {
+  if (!db) return null;
+  try {
+    const wsSnap = await getDoc(doc(db, 'workspaces', workspaceId));
+    if (!wsSnap.exists()) return null;
+
+    const [membersSnap, divSnap, catSnap] = await Promise.all([
+      getDocs(collection(db, 'workspaces', workspaceId, 'members')),
+      getDocs(collection(db, 'workspaces', workspaceId, 'divisions')),
+      getDocs(collection(db, 'workspaces', workspaceId, 'categories')),
+    ]);
+
+    const members: WorkspaceMember[] = membersSnap.docs.map((d) => {
+      const m = d.data();
+      return {
+        userId: d.id,
+        username: String(m.username || String(m.email || '').split('@')[0] || d.id.slice(0, 6)),
+        displayName: String(m.displayName || 'Anggota'),
+        email: m.email ? String(m.email) : undefined,
+        photoURL: m.photoURL ? String(m.photoURL) : undefined,
+        role: (m.role || 'anggota') as WorkspaceRole,
+        bidangId: m.bidangId ? String(m.bidangId) : undefined,
+        joinedAt: String(m.joinedAt || new Date().toISOString()),
+      };
+    });
+
+    const divisions: Bidang[] = divSnap.docs
+      .map((d) => {
+        const b = d.data();
+        return {
+          id: d.id,
+          name: String(b.name || 'Bidang'),
+          color: (b.color || 'purple') as BidangColor,
+          icon: String(b.icon || 'Layers'),
+          picName: String(b.picName || 'Koordinator'),
+          picUserId: b.picUserId ? String(b.picUserId) : undefined,
+          description: b.description ? String(b.description) : undefined,
+          order: typeof b.order === 'number' ? b.order : 999,
+        };
+      })
+      .sort((a, b) => a.order - b.order)
+      .map(({ order: _o, ...rest }) => rest);
+
+    const categories: string[] = catSnap.docs
+      .map((d) => ({
+        name: String(d.data().name || d.id),
+        order: typeof d.data().order === 'number' ? d.data().order : 999,
+      }))
+      .sort((a, b) => a.order - b.order)
+      .map((c) => c.name);
+
+    return hydrateWorkspaceFromParts(
+      workspaceId,
+      wsSnap.data() as Record<string, unknown>,
+      members,
+      divisions,
+      categories
+    );
+  } catch (err) {
+    logFirestoreError(err, OperationType.GET, `workspaces/${workspaceId}`);
+    return null;
+  }
+}
+
+export function subscribeUserWorkspaces(
+  userId: string,
+  onUpdate: (summaries: UserWorkspaceSummary[]) => void,
+  onError?: (msg: string) => void
+): () => void {
+  if (!db) {
+    onUpdate([]);
+    return () => {};
+  }
+  const ref = collection(db, 'users', userId, 'workspaces');
+  return onSnapshot(
+    ref,
+    (snap) => {
+      const list: UserWorkspaceSummary[] = snap.docs
+        .map((d) => {
+          const data = d.data();
+          return {
+            workspaceId: String(data.workspaceId || d.id),
+            name: String(data.name || 'Ruang Kelompok'),
+            description: String(data.description || ''),
+            joinCode: String(data.joinCode || ''),
+            role: (data.role || 'anggota') as WorkspaceRole,
+            joinedAt: String(data.joinedAt || ''),
+          };
+        })
+        .sort((a, b) => b.joinedAt.localeCompare(a.joinedAt));
+      onUpdate(list);
+    },
+    (err) => {
+      logFirestoreError(err, OperationType.LIST, `users/${userId}/workspaces`);
+      onError?.(translateFirebaseError(err, 'Gagal memuat daftar ruang.'));
+    }
+  );
+}
+
+export function subscribeWorkspace(
+  workspaceId: string,
+  onUpdate: (workspace: Workspace | null) => void,
+  onError?: (msg: string) => void
+): () => void {
+  if (!db) {
+    onUpdate(null);
+    return () => {};
+  }
+
+  let wsData: Record<string, unknown> | null = null;
+  let members: WorkspaceMember[] = [];
+  let divisions: Bidang[] = [];
+  let categories: string[] = [];
+  let hasWs = false;
+  let hasMembers = false;
+
+  const emitIfReady = () => {
+    if (!hasWs || !wsData) {
+      if (hasWs && !wsData) onUpdate(null);
+      return;
+    }
+    if (!hasMembers) return;
+    onUpdate(hydrateWorkspaceFromParts(workspaceId, wsData, members, divisions, categories));
+  };
+
+  const unsubWs = onSnapshot(
+    doc(db, 'workspaces', workspaceId),
+    (snap) => {
+      hasWs = true;
+      wsData = snap.exists() ? (snap.data() as Record<string, unknown>) : null;
+      emitIfReady();
+    },
+    (err) => {
+      logFirestoreError(err, OperationType.GET, `workspaces/${workspaceId}`);
+      onError?.(translateFirebaseError(err, 'Gagal menyinkronkan data ruang.'));
+    }
+  );
+
+  const unsubMembers = onSnapshot(
+    collection(db, 'workspaces', workspaceId, 'members'),
+    (snap) => {
+      hasMembers = true;
+      members = snap.docs.map((d) => {
+        const m = d.data();
+        return {
+          userId: d.id,
+          username: String(m.username || String(m.email || '').split('@')[0] || d.id.slice(0, 6)),
+          displayName: String(m.displayName || 'Anggota'),
+          email: m.email ? String(m.email) : undefined,
+          photoURL: m.photoURL ? String(m.photoURL) : undefined,
+          role: (m.role || 'anggota') as WorkspaceRole,
+          bidangId: m.bidangId ? String(m.bidangId) : undefined,
+          joinedAt: String(m.joinedAt || new Date().toISOString()),
+        };
+      });
+      emitIfReady();
+    },
+    (err) => {
+      logFirestoreError(err, OperationType.LIST, `workspaces/${workspaceId}/members`);
+    }
+  );
+
+  const unsubDivisions = onSnapshot(
+    collection(db, 'workspaces', workspaceId, 'divisions'),
+    (snap) => {
+      divisions = snap.docs
+        .map((d) => {
+          const b = d.data();
+          return {
+            id: d.id,
+            name: String(b.name || 'Bidang'),
+            color: (b.color || 'purple') as BidangColor,
+            icon: String(b.icon || 'Layers'),
+            picName: String(b.picName || 'Koordinator'),
+            picUserId: b.picUserId ? String(b.picUserId) : undefined,
+            description: b.description ? String(b.description) : undefined,
+            order: typeof b.order === 'number' ? b.order : 999,
+          };
+        })
+        .sort((a, b) => a.order - b.order)
+        .map(({ order: _o, ...rest }) => rest);
+      emitIfReady();
+    },
+    (err) => {
+      logFirestoreError(err, OperationType.LIST, `workspaces/${workspaceId}/divisions`);
+    }
+  );
+
+  const unsubCategories = onSnapshot(
+    collection(db, 'workspaces', workspaceId, 'categories'),
+    (snap) => {
+      categories = snap.docs
+        .map((d) => ({
+          name: String(d.data().name || d.id),
+          order: typeof d.data().order === 'number' ? d.data().order : 999,
+        }))
+        .sort((a, b) => a.order - b.order)
+        .map((c) => c.name);
+      emitIfReady();
+    },
+    (err) => {
+      logFirestoreError(err, OperationType.LIST, `workspaces/${workspaceId}/categories`);
+    }
+  );
+
+  return () => {
+    unsubWs();
+    unsubMembers();
+    unsubDivisions();
+    unsubCategories();
+  };
+}
+
+export async function createWorkspace(params: {
   name: string;
   description: string;
   templateId: WorkspaceTemplateId;
   creator: User;
   customTerms?: Partial<WorkspaceTerms>;
   customBidangList?: Omit<Bidang, 'id'>[];
-}): Workspace {
+}): Promise<{ workspace: Workspace } | { error: string }> {
+  if (!db) {
+    return { error: 'Firebase belum dikonfigurasi.' };
+  }
+
   const template =
     WORKSPACE_TEMPLATES.find((t) => t.id === params.templateId) ?? WORKSPACE_TEMPLATES[6];
-
-  const periodId = generateId('prd');
   const now = new Date();
   const sixMonths = new Date(now);
   sixMonths.setMonth(sixMonths.getMonth() + 6);
+  const nowIso = now.toISOString();
 
+  const periodId = generateId('prd');
   const initialPeriod: Period = {
     id: periodId,
     name: `Periode ${now.getFullYear()}`,
-    startDate: now.toISOString().slice(0, 10),
+    startDate: nowIso.slice(0, 10),
     endDate: sixMonths.toISOString().slice(0, 10),
     isActive: true,
   };
@@ -244,289 +534,357 @@ export function createWorkspace(params: {
     id: generateId('bdg'),
   }));
 
-  const existingCodes = new Set(getWorkspaces().map((w) => stripHyphens(w.joinCode.toUpperCase())));
-  const rawPrefix = params.name.replace(/[^A-Za-z0-9]/g, '').toUpperCase().slice(0, 4);
-  const prefix = rawPrefix.length >= 2 ? rawPrefix : 'RUANG';
-  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-  let joinCode = '';
-  for (let attempt = 0; attempt < 10; attempt++) {
-    const suffix = Array.from({ length: 4 }, () => chars[Math.floor(Math.random() * chars.length)]).join('');
-    const candidate = `${prefix}-${suffix}`;
-    if (!existingCodes.has(stripHyphens(candidate))) {
-      joinCode = candidate;
-      break;
-    }
-  }
-  if (!joinCode) {
-    joinCode = `${prefix}-${Date.now().toString(36).slice(-4).toUpperCase()}`;
-  }
-
-  const workspace: Workspace = {
-    id: generateId('ws'),
-    name: params.name.trim(),
-    description: params.description.trim() || template.subtitle,
-    joinCode,
-    templateId: template.id,
-    accentTheme: template.accentTheme,
-    isPublicLinkEnabled: true,
-    activePrompt: template.defaultPrompt,
-    terms: {
-      ...template.terms,
-      ...params.customTerms,
-    },
-    bidangList,
-    categories: [...template.categories],
-    statuses: [...DEFAULT_STATUSES],
-    periods: [initialPeriod],
-    activePeriodId: periodId,
-    members: [
-      {
-        userId: params.creator.id,
-        username: params.creator.username,
-        displayName: params.creator.displayName || params.creator.username,
-        role: 'admin',
-        joinedAt: now.toISOString(),
-      },
-    ],
-    createdAt: now.toISOString(),
+  const terms: WorkspaceTerms = {
+    ...template.terms,
+    ...params.customTerms,
   };
 
-  const all = getWorkspaces();
-  writeStorage(STORAGE_KEYS.WORKSPACES, [...all, workspace]);
-  return workspace;
-}
+  const wsId = generateId('ws');
 
-export function buildWorkspaceInviteLink(workspace: Workspace): string {
-  const origin = typeof window !== 'undefined' ? window.location.origin : '';
-  const payload = encodeInvitePayload(workspace as unknown as Record<string, unknown>);
-  const base = `${origin}/?ruang=${encodeURIComponent(workspace.joinCode)}`;
-  return payload ? `${base}&u=${encodeURIComponent(payload)}` : base;
-}
-
-export async function createWorkspaceAsync(params: {
-  name: string;
-  description: string;
-  templateId: WorkspaceTemplateId;
-  creator: User;
-  customTerms?: Partial<WorkspaceTerms>;
-  customBidangList?: Omit<Bidang, 'id'>[];
-}): Promise<Workspace> {
-  await hydrateFromServer();
-  const created = createWorkspace(params);
   try {
-    const res = await fetch('/api/workspaces', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ workspace: created }),
-    });
-    if (res.ok) {
-      const data = (await res.json()) as { workspace?: Workspace; workspaces?: Workspace[] };
-      if (Array.isArray(data.workspaces)) {
-        writeStorage(STORAGE_KEYS.WORKSPACES, data.workspaces, true);
+    const finalCode = await runTransaction(db, async (tx) => {
+      let chosenCode = '';
+      for (let attempt = 0; attempt < 8; attempt++) {
+        const candidate = generateRandomJoinCode(7);
+        const codeRef = doc(db!, 'joinCodes', candidate);
+        const snap = await tx.get(codeRef);
+        if (!snap.exists()) {
+          chosenCode = candidate;
+          break;
+        }
       }
-      if (data.workspace) return data.workspace;
-    }
-  } catch {
-    // Fallback tetap menggunakan hasil createWorkspace lokal
-  }
-  return created;
-}
+      if (!chosenCode) {
+        chosenCode = generateRandomJoinCode(8);
+      }
 
-export function joinWorkspaceByCode(params: {
-  code: string;
-  user: User;
-  inviteWorkspace?: Workspace | null;
-}): { workspace: Workspace } | { error: string } {
-  const extracted = extractInviteFromText<Workspace>(params.code);
-  const cleanCode = extracted.code;
-  const cleanNoHyphen = stripHyphens(cleanCode);
-  const candidateInvite = params.inviteWorkspace ?? extracted.inviteWorkspace;
+      const wsRef = doc(db!, 'workspaces', wsId);
+      const codeRef = doc(db!, 'joinCodes', chosenCode);
+      const memberRef = doc(db!, 'workspaces', wsId, 'members', params.creator.id);
+      const userWsRef = doc(db!, 'users', params.creator.id, 'workspaces', wsId);
 
-  if (!cleanNoHyphen) {
-    return { error: 'Masukkan kode ruang terlebih dahulu.' };
-  }
+      const cleanName = params.name.trim();
+      const cleanDesc = params.description.trim() || template.subtitle;
 
-  const workspaces = getWorkspaces();
-  let idx = workspaces.findIndex((w) => {
-    const wsCode = normalizeJoinCode(w.joinCode);
-    return wsCode === cleanCode || stripHyphens(wsCode) === cleanNoHyphen;
-  });
+      tx.set(wsRef, {
+        name: cleanName,
+        description: cleanDesc,
+        template: template.id,
+        templateId: template.id,
+        joinCode: chosenCode,
+        ownerUid: params.creator.id,
+        terminology: terms,
+        terms,
+        themeColor: template.accentTheme,
+        accentTheme: template.accentTheme,
+        activeQuestion: template.defaultPrompt,
+        activePrompt: template.defaultPrompt,
+        visibility: 'publik',
+        isPublicLinkEnabled: true,
+        statuses: [...DEFAULT_STATUSES],
+        periods: [initialPeriod],
+        activePeriodId: periodId,
+        createdAt: nowIso,
+      });
 
-  if (idx === -1 && candidateInvite && candidateInvite.id && candidateInvite.joinCode) {
-    const invCode = normalizeJoinCode(candidateInvite.joinCode);
-    if (invCode === cleanCode || stripHyphens(invCode) === cleanNoHyphen) {
-      workspaces.push(candidateInvite);
-      idx = workspaces.length - 1;
-    }
-  }
+      tx.set(codeRef, {
+        workspaceId: wsId,
+        createdAt: nowIso,
+      });
 
-  if (idx === -1) {
-    return { error: 'Kode ruang tidak ditemukan. Periksa kembali kode dari admin ruangmu.' };
-  }
+      tx.set(memberRef, {
+        role: 'admin',
+        displayName: params.creator.displayName || params.creator.username,
+        username: params.creator.username,
+        email: params.creator.email,
+        photoURL: params.creator.photoURL || '',
+        joinedAt: nowIso,
+      });
 
-  const ws = workspaces[idx];
-  const alreadyMember = ws.members.some((m) => m.userId === params.user.id);
-  if (!alreadyMember) {
-    const newMember: WorkspaceMember = {
-      userId: params.user.id,
-      username: params.user.username,
-      displayName: params.user.displayName || params.user.username,
-      role: 'anggota',
-      joinedAt: new Date().toISOString(),
-    };
-    workspaces[idx] = {
-      ...ws,
-      members: [...ws.members, newMember],
-    };
-  }
-  writeStorage(STORAGE_KEYS.WORKSPACES, workspaces);
-  return { workspace: workspaces[idx] };
-}
+      bidangList.forEach((b, idx) => {
+        tx.set(doc(db!, 'workspaces', wsId, 'divisions', b.id), {
+          name: b.name,
+          color: b.color,
+          icon: b.icon,
+          picName: b.picName,
+          order: idx,
+        });
+      });
 
-export async function joinWorkspaceByCodeAsync(params: {
-  code: string;
-  user: User;
-  inviteWorkspace?: Workspace | null;
-}): Promise<{ workspace: Workspace } | { error: string }> {
-  const extracted = extractInviteFromText<Workspace>(params.code);
-  const cleanCode = extracted.code;
-  const candidateInvite = params.inviteWorkspace ?? extracted.inviteWorkspace ?? null;
+      template.categories.forEach((cat, idx) => {
+        tx.set(doc(db!, 'workspaces', wsId, 'categories', `cat_${idx + 1}`), {
+          name: cat,
+          order: idx,
+        });
+      });
 
-  if (!stripHyphens(cleanCode)) {
-    return { error: 'Masukkan kode ruang terlebih dahulu.' };
-  }
+      tx.set(userWsRef, {
+        workspaceId: wsId,
+        name: cleanName,
+        description: cleanDesc,
+        joinCode: chosenCode,
+        role: 'admin',
+        joinedAt: nowIso,
+      });
 
-  // Sinkronkan terlebih dahulu agar ruang yang baru dibuat di browser/perangkat lain langsung terbaca
-  await hydrateFromServer();
+      return chosenCode;
+    });
 
-  // Coba gabung atomik melalui server agar keanggotaan tersimpan sebelum lanjut
-  try {
-    const res = await fetch('/api/workspaces/join', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        code: cleanCode,
-        user: {
-          id: params.user.id,
-          username: params.user.username,
-          displayName: params.user.displayName,
+    const workspace: Workspace = {
+      id: wsId,
+      name: params.name.trim(),
+      description: params.description.trim() || template.subtitle,
+      joinCode: finalCode,
+      ownerUid: params.creator.id,
+      templateId: template.id,
+      accentTheme: template.accentTheme,
+      isPublicLinkEnabled: true,
+      activePrompt: template.defaultPrompt,
+      terms,
+      bidangList,
+      categories: [...template.categories],
+      statuses: [...DEFAULT_STATUSES],
+      periods: [initialPeriod],
+      activePeriodId: periodId,
+      members: [
+        {
+          userId: params.creator.id,
+          username: params.creator.username,
+          displayName: params.creator.displayName || params.creator.username,
+          email: params.creator.email,
+          photoURL: params.creator.photoURL,
+          role: 'admin',
+          joinedAt: nowIso,
         },
-        inviteWorkspace: candidateInvite,
-      }),
-    });
-    if (res.ok) {
-      const data = (await res.json()) as { workspace: Workspace; workspaces?: Workspace[] };
-      if (Array.isArray(data.workspaces)) {
-        writeStorage(STORAGE_KEYS.WORKSPACES, data.workspaces, true);
-      }
-      return { workspace: data.workspace };
-    }
-
-    // Jika server belum memiliki ruang yang hanya ada di lokal tab ini, cek lokal lalu sinkronkan
-    const localResult = joinWorkspaceByCode({
-      code: cleanCode,
-      user: params.user,
-      inviteWorkspace: candidateInvite,
-    });
-    if (!('error' in localResult)) {
-      return localResult;
-    }
-
-    const errBody = (await res.json().catch(() => null)) as { error?: string } | null;
-    return {
-      error:
-        errBody?.error ||
-        'Kode ruang tidak ditemukan. Periksa kembali kode dari admin ruangmu.',
+      ],
+      createdAt: nowIso,
     };
-  } catch {
-    return joinWorkspaceByCode({
-      code: cleanCode,
-      user: params.user,
-      inviteWorkspace: candidateInvite,
-    });
+
+    return { workspace };
+  } catch (err) {
+    logFirestoreError(err, OperationType.WRITE, `workspaces/${wsId}`);
+    return { error: translateFirebaseError(err, 'Gagal membuat ruang baru di Firestore.') };
   }
 }
 
-export function updateWorkspaceJoinCode(
-  workspaceId: string,
-  rawNewCode: string
-): { workspace: Workspace } | { error: string } {
-  const formatted = normalizeJoinCode(rawNewCode).replace(/[^A-Z0-9-]/g, '');
-  const stripped = stripHyphens(formatted);
-  if (stripped.length < 4 || stripped.length > 16) {
-    return { error: 'Kode ruang harus terdiri dari 4–16 huruf atau angka.' };
+export async function joinWorkspaceByCode(params: {
+  code: string;
+  user: User;
+}): Promise<{ workspace: Workspace } | { error: string }> {
+  if (!db) {
+    return { error: 'Firebase belum dikonfigurasi.' };
+  }
+  const cleanCode = normalizeJoinCode(params.code);
+  if (!cleanCode) {
+    return { error: 'Masukkan kode ruang terlebih dahulu.' };
   }
 
-  const workspaces = getWorkspaces();
-  const duplicate = workspaces.some(
-    (w) => w.id !== workspaceId && stripHyphens(normalizeJoinCode(w.joinCode)) === stripped
-  );
-  if (duplicate) {
-    return { error: 'Kode ruang ini sudah dipakai ruang lain. Pilih kombinasi lain.' };
-  }
-
-  const idx = workspaces.findIndex((w) => w.id === workspaceId);
-  if (idx === -1) return { error: 'Ruang tidak ditemukan.' };
-
-  workspaces[idx] = { ...workspaces[idx], joinCode: formatted };
-  writeStorage(STORAGE_KEYS.WORKSPACES, workspaces);
-  return { workspace: workspaces[idx] };
-}
-
-export async function updateWorkspaceJoinCodeAsync(
-  workspaceId: string,
-  rawNewCode: string
-): Promise<{ workspace: Workspace } | { error: string }> {
-  await hydrateFromServer();
-  const res = updateWorkspaceJoinCode(workspaceId, rawNewCode);
-  if ('error' in res) return res;
   try {
-    await fetch('/api/workspaces', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ workspace: res.workspace }),
-    });
-  } catch {
-    // Abaikan jika offline
-  }
-  return res;
-}
-
-export function updateWorkspace(updated: Workspace): void {
-  const workspaces = getWorkspaces();
-  const idx = workspaces.findIndex((w) => w.id === updated.id);
-  if (idx !== -1) {
-    workspaces[idx] = updated;
-    writeStorage(STORAGE_KEYS.WORKSPACES, workspaces);
-    if (typeof fetch !== 'undefined') {
-      fetch('/api/workspaces', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ workspace: updated }),
-      }).catch(() => undefined);
+    const codeSnap = await getDoc(doc(db, 'joinCodes', cleanCode));
+    if (!codeSnap.exists()) {
+      return { error: 'Kode tidak ditemukan' };
     }
+
+    const workspaceId = String(codeSnap.data().workspaceId || '');
+    if (!workspaceId) {
+      return { error: 'Kode tidak ditemukan' };
+    }
+
+    const memberRef = doc(db, 'workspaces', workspaceId, 'members', params.user.id);
+    const memberSnap = await getDoc(memberRef);
+    const nowIso = new Date().toISOString();
+
+    let memberRole: WorkspaceRole = 'anggota';
+    let joinedAt = nowIso;
+
+    if (!memberSnap.exists()) {
+      await setDoc(memberRef, {
+        role: 'anggota',
+        displayName: params.user.displayName || params.user.username,
+        username: params.user.username,
+        email: params.user.email,
+        photoURL: params.user.photoURL || '',
+        joinedAt: nowIso,
+      });
+    } else {
+      memberRole = (memberSnap.data().role || 'anggota') as WorkspaceRole;
+      joinedAt = String(memberSnap.data().joinedAt || nowIso);
+    }
+
+    const ws = await fetchWorkspaceFull(workspaceId);
+    if (!ws) {
+      return { error: 'Kode tidak ditemukan' };
+    }
+
+    await setDoc(doc(db, 'users', params.user.id, 'workspaces', workspaceId), {
+      workspaceId,
+      name: ws.name,
+      description: ws.description,
+      joinCode: ws.joinCode,
+      role: memberRole,
+      joinedAt,
+    });
+
+    return { workspace: ws };
+  } catch (err) {
+    logFirestoreError(err, OperationType.WRITE, `joinCodes/${cleanCode}`);
+    return { error: translateFirebaseError(err, 'Gagal bergabung ke ruang.') };
   }
 }
 
-export function updateMemberRole(
+export async function updateWorkspaceJoinCode(
+  workspaceId: string,
+  rawNewCode: string,
+  currentUserUid?: string
+): Promise<{ joinCode: string } | { error: string }> {
+  if (!db) {
+    return { error: 'Firebase belum dikonfigurasi.' };
+  }
+  const cleanNew = normalizeJoinCode(rawNewCode);
+  if (cleanNew.length < 4 || cleanNew.length > 12) {
+    return { error: 'Kode ruang harus terdiri dari 4–12 huruf kapital atau angka.' };
+  }
+
+  try {
+    await runTransaction(db, async (tx) => {
+      const wsRef = doc(db!, 'workspaces', workspaceId);
+      const wsSnap = await tx.get(wsRef);
+      if (!wsSnap.exists()) {
+        throw new Error('Ruang tidak ditemukan.');
+      }
+      const oldCode = normalizeJoinCode(String(wsSnap.data().joinCode || ''));
+      if (oldCode === cleanNew) return;
+
+      const newCodeRef = doc(db!, 'joinCodes', cleanNew);
+      const newCodeSnap = await tx.get(newCodeRef);
+      if (newCodeSnap.exists()) {
+        throw new Error('DUPLICATE_CODE');
+      }
+
+      if (oldCode) {
+        tx.delete(doc(db!, 'joinCodes', oldCode));
+      }
+      tx.set(newCodeRef, {
+        workspaceId,
+        updatedAt: new Date().toISOString(),
+      });
+      tx.update(wsRef, { joinCode: cleanNew });
+      if (currentUserUid) {
+        tx.update(doc(db!, 'users', currentUserUid, 'workspaces', workspaceId), {
+          joinCode: cleanNew,
+        });
+      }
+    });
+
+    return { joinCode: cleanNew };
+  } catch (err) {
+    if (err instanceof Error && err.message === 'DUPLICATE_CODE') {
+      return { error: 'Kode ruang ini sudah dipakai ruang lain. Pilih kombinasi lain.' };
+    }
+    logFirestoreError(err, OperationType.WRITE, `workspaces/${workspaceId}`);
+    return { error: translateFirebaseError(err, 'Gagal mengubah kode ruang.') };
+  }
+}
+
+export async function updateWorkspace(
+  updated: Workspace,
+  options?: { syncDivisions?: boolean; syncCategories?: boolean; currentUserUid?: string }
+): Promise<void> {
+  if (!db) return;
+  try {
+    const batch = writeBatch(db);
+    const wsRef = doc(db, 'workspaces', updated.id);
+    batch.update(wsRef, {
+      name: updated.name,
+      description: updated.description,
+      terminology: updated.terms,
+      terms: updated.terms,
+      themeColor: updated.accentTheme,
+      accentTheme: updated.accentTheme,
+      activeQuestion: updated.activePrompt,
+      activePrompt: updated.activePrompt,
+      visibility: updated.isPublicLinkEnabled ? 'publik' : 'privat',
+      isPublicLinkEnabled: updated.isPublicLinkEnabled,
+      periods: updated.periods,
+      activePeriodId: updated.activePeriodId,
+      statuses: updated.statuses,
+    });
+
+    if (options?.currentUserUid) {
+      batch.set(
+        doc(db, 'users', options.currentUserUid, 'workspaces', updated.id),
+        {
+          name: updated.name,
+          description: updated.description,
+          joinCode: updated.joinCode,
+        },
+        { merge: true }
+      );
+    }
+
+    if (options?.syncDivisions !== false) {
+      const existingDivs = await getDocs(collection(db, 'workspaces', updated.id, 'divisions'));
+      const keepIds = new Set(updated.bidangList.map((b) => b.id));
+      existingDivs.docs.forEach((d) => {
+        if (!keepIds.has(d.id)) {
+          batch.delete(d.ref);
+        }
+      });
+      updated.bidangList.forEach((b, idx) => {
+        batch.set(doc(db!, 'workspaces', updated.id, 'divisions', b.id), {
+          name: b.name,
+          color: b.color,
+          icon: b.icon,
+          picName: b.picName,
+          ...(b.picUserId ? { picUserId: b.picUserId } : {}),
+          ...(b.description ? { description: b.description } : {}),
+          order: idx,
+        });
+      });
+    }
+
+    if (options?.syncCategories) {
+      const existingCats = await getDocs(collection(db, 'workspaces', updated.id, 'categories'));
+      existingCats.docs.forEach((d) => batch.delete(d.ref));
+      updated.categories.forEach((cat, idx) => {
+        batch.set(doc(db!, 'workspaces', updated.id, 'categories', `cat_${idx + 1}`), {
+          name: cat,
+          order: idx,
+        });
+      });
+    }
+
+    await batch.commit();
+  } catch (err) {
+    logFirestoreError(err, OperationType.UPDATE, `workspaces/${updated.id}`);
+    throw err;
+  }
+}
+
+export async function updateMemberRole(
   workspaceId: string,
   userId: string,
   role: WorkspaceRole,
   bidangId?: string
-): Workspace | undefined {
-  const ws = getWorkspaceById(workspaceId);
-  if (!ws) return undefined;
-  const updated: Workspace = {
-    ...ws,
-    members: ws.members.map((m) => (m.userId === userId ? { ...m, role, bidangId } : m)),
-  };
-  updateWorkspace(updated);
-  return updated;
+): Promise<void> {
+  if (!db) return;
+  try {
+    const memberRef = doc(db, 'workspaces', workspaceId, 'members', userId);
+    await updateDoc(memberRef, {
+      role,
+      ...(bidangId ? { bidangId } : {}),
+    });
+  } catch (err) {
+    logFirestoreError(err, OperationType.UPDATE, `workspaces/${workspaceId}/members/${userId}`);
+    throw err;
+  }
 }
 
-export function createNewPeriod(workspaceId: string, name: string, startDate: string, endDate: string): Workspace | undefined {
-  const ws = getWorkspaceById(workspaceId);
-  if (!ws) return undefined;
+export async function createNewPeriod(
+  workspace: Workspace,
+  name: string,
+  startDate: string,
+  endDate: string
+): Promise<Workspace> {
   const nowIso = new Date().toISOString();
   const newPeriod: Period = {
     id: generateId('prd'),
@@ -535,38 +893,68 @@ export function createNewPeriod(workspaceId: string, name: string, startDate: st
     endDate,
     isActive: true,
   };
-  const updatedPeriods = ws.periods.map((p) =>
+  const updatedPeriods = workspace.periods.map((p) =>
     p.isActive ? { ...p, isActive: false, archivedAt: p.archivedAt || nowIso } : p
   );
   const updated: Workspace = {
-    ...ws,
+    ...workspace,
     periods: [newPeriod, ...updatedPeriods],
     activePeriodId: newPeriod.id,
   };
-  updateWorkspace(updated);
+  await updateWorkspace(updated, { syncDivisions: false });
   return updated;
 }
 
-export function switchActivePeriod(workspaceId: string, periodId: string): Workspace | undefined {
-  const ws = getWorkspaceById(workspaceId);
-  if (!ws) return undefined;
+export async function switchActivePeriod(
+  workspace: Workspace,
+  periodId: string
+): Promise<Workspace> {
   const updated: Workspace = {
-    ...ws,
+    ...workspace,
     activePeriodId: periodId,
-    periods: ws.periods.map((p) => ({ ...p, isActive: p.id === periodId })),
+    periods: workspace.periods.map((p) => ({ ...p, isActive: p.id === periodId })),
   };
-  updateWorkspace(updated);
+  await updateWorkspace(updated, { syncDivisions: false });
   return updated;
 }
 
-// Usulan Bidang baru oleh Pengelola/Anggota Inti
-export function getBidangProposals(workspaceId: string): BidangProposal[] {
-  return readStorage<BidangProposal[]>(STORAGE_KEYS.BIDANG_PROPOSALS, []).filter(
-    (p) => p.workspaceId === workspaceId
+export function subscribeBidangProposals(
+  workspaceId: string,
+  onUpdate: (proposals: BidangProposal[]) => void
+): () => void {
+  if (!db) {
+    onUpdate([]);
+    return () => {};
+  }
+  return onSnapshot(
+    collection(db, 'workspaces', workspaceId, 'bidangProposals'),
+    (snap) => {
+      const list: BidangProposal[] = snap.docs
+        .map((d) => {
+          const data = d.data();
+          return {
+            id: d.id,
+            workspaceId,
+            proposedByUserId: String(data.proposedByUserId || ''),
+            proposedByName: String(data.proposedByName || 'Pengelola'),
+            name: String(data.name || ''),
+            color: (data.color || 'purple') as BidangColor,
+            icon: String(data.icon || 'Layers'),
+            reason: String(data.reason || ''),
+            status: (data.status || 'menunggu') as 'menunggu' | 'disetujui' | 'ditolak',
+            createdAt: String(data.createdAt || ''),
+          };
+        })
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+      onUpdate(list);
+    },
+    (err) => {
+      logFirestoreError(err, OperationType.LIST, `workspaces/${workspaceId}/bidangProposals`);
+    }
   );
 }
 
-export function submitBidangProposal(params: {
+export async function submitBidangProposal(params: {
   workspaceId: string;
   proposedByUserId: string;
   proposedByName: string;
@@ -574,45 +962,42 @@ export function submitBidangProposal(params: {
   color: BidangColor;
   icon: string;
   reason: string;
-}): BidangProposal {
-  const all = readStorage<BidangProposal[]>(STORAGE_KEYS.BIDANG_PROPOSALS, []);
-  const proposal: BidangProposal = {
-    id: generateId('bprop'),
+}): Promise<void> {
+  if (!db) return;
+  const id = generateId('bprop');
+  await setDoc(doc(db, 'workspaces', params.workspaceId, 'bidangProposals', id), {
     ...params,
     status: 'menunggu',
     createdAt: new Date().toISOString(),
-  };
-  writeStorage(STORAGE_KEYS.BIDANG_PROPOSALS, [proposal, ...all]);
-  return proposal;
+  });
 }
 
-export function resolveBidangProposal(
-  proposalId: string,
+export async function resolveBidangProposal(
+  workspace: Workspace,
+  proposal: BidangProposal,
   decision: 'disetujui' | 'ditolak'
-): void {
-  const all = readStorage<BidangProposal[]>(STORAGE_KEYS.BIDANG_PROPOSALS, []);
-  const idx = all.findIndex((p) => p.id === proposalId);
-  if (idx === -1) return;
-  const proposal = all[idx];
-  all[idx] = { ...proposal, status: decision };
-  writeStorage(STORAGE_KEYS.BIDANG_PROPOSALS, all);
+): Promise<void> {
+  if (!db) return;
+  await updateDoc(
+    doc(db, 'workspaces', workspace.id, 'bidangProposals', proposal.id),
+    { status: decision }
+  );
 
   if (decision === 'disetujui') {
-    const ws = getWorkspaceById(proposal.workspaceId);
-    if (ws) {
-      const newBidang: Bidang = {
-        id: generateId('bdg'),
-        name: proposal.name,
-        color: proposal.color,
-        icon: proposal.icon,
-        picName: proposal.proposedByName,
-        picUserId: proposal.proposedByUserId,
-        description: proposal.reason,
-      };
-      updateWorkspace({
-        ...ws,
-        bidangList: [...ws.bidangList, newBidang],
-      });
-    }
+    const newBidangId = generateId('bdg');
+    await setDoc(doc(db, 'workspaces', workspace.id, 'divisions', newBidangId), {
+      name: proposal.name,
+      color: proposal.color,
+      icon: proposal.icon,
+      picName: proposal.proposedByName,
+      picUserId: proposal.proposedByUserId,
+      description: proposal.reason,
+      order: workspace.bidangList.length,
+    });
   }
+}
+
+export async function leaveOrDeleteJoinedIndex(userId: string, workspaceId: string): Promise<void> {
+  if (!db) return;
+  await deleteDoc(doc(db, 'users', userId, 'workspaces', workspaceId));
 }

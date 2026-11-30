@@ -39,7 +39,6 @@ interface IdeaDetailViewProps {
   role: WorkspaceRole | null;
   isGuest: boolean;
   onBack: () => void;
-  onIdeaUpdated: (updated: Idea) => void;
   onConvertToProgram: (idea: Idea) => void;
 }
 
@@ -50,61 +49,72 @@ export function IdeaDetailView({
   role,
   isGuest,
   onBack,
-  onIdeaUpdated,
   onConvertToProgram,
 }: IdeaDetailViewProps) {
   const [additionText, setAdditionText] = useState('');
   const [additionAnon, setAdditionAnon] = useState(false);
   const [additionError, setAdditionError] = useState('');
+  const [sendingAddition, setSendingAddition] = useState(false);
 
   const [commentText, setCommentText] = useState('');
   const [commentError, setCommentError] = useState('');
   const [commentSuccess, setCommentSuccess] = useState('');
+  const [sendingComment, setSendingComment] = useState(false);
 
   const [statusChoice, setStatusChoice] = useState<IdeaStatus>(idea.status);
   const [statusReason, setStatusReason] = useState(idea.statusReason || '');
   const [statusSavedMsg, setStatusSavedMsg] = useState('');
+  const [statusError, setStatusError] = useState('');
+  const [savingStatus, setSavingStatus] = useState(false);
 
   const [reportOpen, setReportOpen] = useState(false);
   const [reportReason, setReportReason] = useState('');
   const [reportSent, setReportSent] = useState(false);
+  const [sendingReport, setSendingReport] = useState(false);
 
   const bidang = workspace.bidangList.find((b) => b.id === idea.bidangId);
   const colorCfg = bidang ? BIDANG_COLOR_MAP[bidang.color] : BIDANG_COLOR_MAP.purple;
   const hasVoted = user ? idea.votes.includes(user.id) : false;
   const canManage = role === 'admin' || role === 'pengelola';
 
-  function handleVote() {
+  async function handleVote() {
     if (!user || isGuest) return;
-    const updated = toggleVoteIdea(idea.id, user.id);
-    if (updated) onIdeaUpdated(updated);
+    try {
+      await toggleVoteIdea(workspace.id, idea.id, user.id, hasVoted);
+    } catch (err) {
+      console.error('Gagal mengirim dukungan:', err);
+    }
   }
 
-  function handleAddExtension(e: React.FormEvent) {
+  async function handleAddExtension(e: React.FormEvent) {
     e.preventDefault();
-    if (!user || isGuest || !additionText.trim()) return;
+    if (!user || isGuest || !additionText.trim() || sendingAddition) return;
     setAdditionError('');
-    const res = addIdeaExtension({
-      ideaId: idea.id,
+    setSendingAddition(true);
+    const res = await addIdeaExtension({
+      workspaceId: workspace.id,
+      idea,
       user,
       content: additionText,
       isAnonymous: additionAnon,
     });
+    setSendingAddition(false);
     if ('error' in res) {
       setAdditionError(res.error);
       return;
     }
     setAdditionText('');
-    onIdeaUpdated(res.idea);
   }
 
-  function handleAddComment(e: React.FormEvent) {
+  async function handleAddComment(e: React.FormEvent) {
     e.preventDefault();
-    if (!user || isGuest || !role || !commentText.trim()) return;
+    if (!user || isGuest || !role || !commentText.trim() || sendingComment) return;
     setCommentError('');
     setCommentSuccess('');
+    setSendingComment(true);
     const autoApprove = role === 'admin' || role === 'pengelola' || role === 'pengamat';
-    const res = addIdeaComment({
+    const res = await addIdeaComment({
+      workspaceId: workspace.id,
       ideaId: idea.id,
       user,
       role,
@@ -112,6 +122,7 @@ export function IdeaDetailView({
       isAdvisorNote: role === 'pengamat',
       autoApprove,
     });
+    setSendingComment(false);
     if ('error' in res) {
       setCommentError(res.error);
       return;
@@ -122,35 +133,46 @@ export function IdeaDetailView({
         ? 'Tanggapan berhasil ditambahkan.'
         : 'Komentar terkirim dan menunggu persetujuan moderator.'
     );
-    onIdeaUpdated(res.idea);
   }
 
-  function handleStatusSave(e: React.FormEvent) {
+  async function handleStatusSave(e: React.FormEvent) {
     e.preventDefault();
-    const updated = updateIdeaStatus(idea.id, statusChoice, statusReason);
-    if (updated) {
-      onIdeaUpdated(updated);
+    setStatusError('');
+    setSavingStatus(true);
+    try {
+      await updateIdeaStatus(workspace.id, idea, statusChoice, statusReason);
       setStatusSavedMsg('Status diperbarui');
       setTimeout(() => setStatusSavedMsg(''), 2500);
+    } catch {
+      setStatusError('Gagal memperbarui status.');
+    } finally {
+      setSavingStatus(false);
     }
   }
 
-  function handleSubmitReport(e: React.FormEvent) {
+  async function handleSubmitReport(e: React.FormEvent) {
     e.preventDefault();
-    if (!user || !reportReason.trim()) return;
-    submitViolationReport({
-      workspaceId: workspace.id,
-      ideaId: idea.id,
-      reportedByUserId: user.id,
-      reportedByName: user.displayName || user.username,
-      reason: reportReason.trim(),
-    });
-    setReportSent(true);
-    setReportReason('');
-    setTimeout(() => {
-      setReportOpen(false);
-      setReportSent(false);
-    }, 1500);
+    if (!user || !reportReason.trim() || sendingReport) return;
+    setSendingReport(true);
+    try {
+      await submitViolationReport({
+        workspaceId: workspace.id,
+        ideaId: idea.id,
+        reportedByUserId: user.id,
+        reportedByName: user.displayName || user.username,
+        reason: reportReason.trim(),
+      });
+      setReportSent(true);
+      setReportReason('');
+      setTimeout(() => {
+        setReportOpen(false);
+        setReportSent(false);
+      }, 1500);
+    } catch (err) {
+      console.error('Gagal mengirim laporan:', err);
+    } finally {
+      setSendingReport(false);
+    }
   }
 
   const visibleComments = idea.comments.filter(
@@ -217,9 +239,10 @@ export function IdeaDetailView({
             </button>
             <button
               type="submit"
-              className="rounded-xl bg-rose-600 px-4 py-1.5 text-xs font-bold text-white hover:bg-rose-700 cursor-pointer"
+              disabled={sendingReport}
+              className="rounded-xl bg-rose-600 px-4 py-1.5 text-xs font-bold text-white hover:bg-rose-700 disabled:opacity-60 cursor-pointer"
             >
-              Kirim Laporan
+              {sendingReport ? 'Mengirim...' : 'Kirim Laporan'}
             </button>
           </div>
         </form>
@@ -373,10 +396,11 @@ export function IdeaDetailView({
                   </label>
                   <button
                     type="submit"
-                    className="inline-flex min-h-[42px] items-center gap-2 rounded-xl bg-emerald-600 px-4 py-2 text-xs font-bold text-white hover:bg-emerald-700 cursor-pointer"
+                    disabled={sendingAddition}
+                    className="inline-flex min-h-[42px] items-center gap-2 rounded-xl bg-emerald-600 px-4 py-2 text-xs font-bold text-white hover:bg-emerald-700 disabled:opacity-60 cursor-pointer"
                   >
                     <Plus className="h-4 w-4" />
-                    Kirim Tambahan Ide
+                    {sendingAddition ? 'Mengirim...' : 'Kirim Tambahan Ide'}
                   </button>
                 </div>
               </form>
@@ -448,10 +472,11 @@ export function IdeaDetailView({
                   />
                   <button
                     type="submit"
-                    className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl bg-slate-900 px-4 py-2 text-xs font-bold text-white hover:bg-slate-800 dark:bg-indigo-600 dark:hover:bg-indigo-700 cursor-pointer shrink-0"
+                    disabled={sendingComment}
+                    className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl bg-slate-900 px-4 py-2 text-xs font-bold text-white hover:bg-slate-800 disabled:opacity-60 dark:bg-indigo-600 dark:hover:bg-indigo-700 cursor-pointer shrink-0"
                   >
                     <Send className="h-3.5 w-3.5" />
-                    Kirim
+                    {sendingComment ? 'Mengirim...' : 'Kirim'}
                   </button>
                 </div>
               </form>
@@ -529,12 +554,16 @@ export function IdeaDetailView({
               <div className="flex items-center justify-between gap-2">
                 <button
                   type="submit"
-                  className="min-h-[40px] rounded-xl bg-indigo-600 px-4 py-2 text-xs font-bold text-white hover:bg-indigo-700 cursor-pointer"
+                  disabled={savingStatus}
+                  className="min-h-[40px] rounded-xl bg-indigo-600 px-4 py-2 text-xs font-bold text-white hover:bg-indigo-700 disabled:opacity-60 cursor-pointer"
                 >
-                  Simpan Status
+                  {savingStatus ? 'Menyimpan...' : 'Simpan Status'}
                 </button>
                 {statusSavedMsg && (
                   <span className="text-xs font-bold text-emerald-600">{statusSavedMsg}</span>
+                )}
+                {statusError && (
+                  <span className="text-xs font-bold text-rose-600">{statusError}</span>
                 )}
               </div>
 

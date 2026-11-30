@@ -1,23 +1,26 @@
 import { useMemo, useState } from 'react';
 import { GripVertical, Plus, Sparkles } from 'lucide-react';
-import { getPublicIdeas, updateIdeaThemeGroup } from '../../services/ideaService';
+import { getPublicIdeasFromList, updateIdeaThemeGroup } from '../../services/ideaService';
 import { Idea, Workspace, WorkspaceRole } from '../../types/ideacard';
 import { BIDANG_COLOR_MAP } from '../../utils/themeUtils';
 
 interface GroupingBoardProps {
   workspace: Workspace;
   role: WorkspaceRole | null;
+  ideas: Idea[];
   onSelectIdea: (idea: Idea) => void;
-  onRefresh: () => void;
 }
 
 export function GroupingBoard({
   workspace,
   role,
+  ideas: allIdeas,
   onSelectIdea,
-  onRefresh,
 }: GroupingBoardProps) {
-  const ideas = getPublicIdeas(workspace.id, workspace.activePeriodId);
+  const ideas = useMemo(
+    () => getPublicIdeasFromList(allIdeas, workspace.activePeriodId),
+    [allIdeas, workspace.activePeriodId]
+  );
   const [customThemes, setCustomThemes] = useState<string[]>([]);
   const [newThemeInput, setNewThemeInput] = useState('');
   const [draggedIdeaId, setDraggedIdeaId] = useState<string | null>(null);
@@ -42,10 +45,15 @@ export function GroupingBoard({
     setNewThemeInput('');
   }
 
-  function handleMoveIdea(ideaId: string, targetTheme: string) {
+  async function handleMoveIdea(ideaId: string, targetTheme: string) {
     if (!canEdit) return;
-    updateIdeaThemeGroup(ideaId, targetTheme);
-    onRefresh();
+    const target = ideas.find((i) => i.id === ideaId);
+    if (!target) return;
+    try {
+      await updateIdeaThemeGroup(workspace.id, target, targetTheme);
+    } catch (err) {
+      console.error('Gagal memindahkan tema ide:', err);
+    }
   }
 
   return (

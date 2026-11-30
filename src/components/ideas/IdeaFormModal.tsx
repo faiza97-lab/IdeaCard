@@ -55,6 +55,9 @@ export function IdeaFormModal({
   const [showAuthorNameInPublic, setShowAuthorNameInPublic] = useState(true);
   const [wantOralDiscussion, setWantOralDiscussion] = useState(false);
   const [error, setError] = useState('');
+  const [submitting, setSubmitting] = useState(false);
+  const [savingBidang, setSavingBidang] = useState(false);
+  const [savingReflection, setSavingReflection] = useState(false);
 
   // Step 2: Refleksi Singkat 1-5 setelah kirim ide
   const [submittedIdea, setSubmittedIdea] = useState<Idea | null>(null);
@@ -88,22 +91,29 @@ export function IdeaFormModal({
     setBidangDraft(next);
   }
 
-  function handleSaveInlineBidang() {
+  async function handleSaveInlineBidang() {
     const cleaned = bidangDraft.map((b, idx) => ({
       ...b,
       name: b.name.trim() || `${workspace.terms.bidangSingular} ${idx + 1}`,
     }));
     if (cleaned.length === 0) return;
-    const updatedWs: Workspace = { ...workspace, bidangList: cleaned };
-    updateWorkspace(updatedWs);
-    if (onWorkspaceUpdated) onWorkspaceUpdated(updatedWs);
-    if (!cleaned.some((b) => b.id === bidangId)) {
-      setBidangId(cleaned[0].id);
+    setSavingBidang(true);
+    try {
+      const updatedWs: Workspace = { ...workspace, bidangList: cleaned };
+      await updateWorkspace(updatedWs, { syncDivisions: true, currentUserUid: user.id });
+      if (onWorkspaceUpdated) onWorkspaceUpdated(updatedWs);
+      if (!cleaned.some((b) => b.id === bidangId)) {
+        setBidangId(cleaned[0].id);
+      }
+      setEditingBidangOpen(false);
+    } catch {
+      setError('Gagal menyimpan daftar bidang ke server.');
+    } finally {
+      setSavingBidang(false);
     }
-    setEditingBidangOpen(false);
   }
 
-  function handleSubmit(e: React.FormEvent) {
+  async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
     setError('');
     if (title.trim().length < 5) {
@@ -115,7 +125,8 @@ export function IdeaFormModal({
       return;
     }
 
-    const res = createIdea({
+    setSubmitting(true);
+    const res = await createIdea({
       workspaceId: workspace.id,
       periodId: workspace.activePeriodId,
       user,
@@ -130,6 +141,7 @@ export function IdeaFormModal({
       wantOralDiscussion,
       autoApproveModeration: role === 'admin',
     });
+    setSubmitting(false);
 
     if ('error' in res) {
       setError(res.error);
@@ -138,15 +150,22 @@ export function IdeaFormModal({
     setSubmittedIdea(res.idea);
   }
 
-  function handleFinishReflection() {
+  async function handleFinishReflection() {
     if (!submittedIdea) return;
-    saveReflection({
-      workspaceId: workspace.id,
-      userId: user.id,
-      ideaId: submittedIdea.id,
-      comfortScore,
-      safetyScore,
-    });
+    setSavingReflection(true);
+    try {
+      await saveReflection({
+        workspaceId: workspace.id,
+        userId: user.id,
+        ideaId: submittedIdea.id,
+        comfortScore,
+        safetyScore,
+      });
+    } catch (err) {
+      console.error('Gagal menyimpan refleksi:', err);
+    } finally {
+      setSavingReflection(false);
+    }
     onCreated(submittedIdea);
     onClose();
   }
@@ -266,10 +285,11 @@ export function IdeaFormModal({
               </button>
               <button
                 type="button"
+                disabled={savingReflection}
                 onClick={handleFinishReflection}
-                className="min-h-[44px] rounded-2xl bg-indigo-600 px-6 py-2.5 text-sm font-bold text-white hover:bg-indigo-700 cursor-pointer"
+                className="min-h-[44px] rounded-2xl bg-indigo-600 px-6 py-2.5 text-sm font-bold text-white hover:bg-indigo-700 disabled:opacity-60 cursor-pointer"
               >
-                Simpan Refleksi &amp; Selesai
+                {savingReflection ? 'Menyimpan...' : 'Simpan Refleksi & Selesai'}
               </button>
             </div>
           </div>
@@ -506,11 +526,12 @@ export function IdeaFormModal({
                   </button>
                   <button
                     type="button"
+                    disabled={savingBidang}
                     onClick={handleSaveInlineBidang}
-                    className="inline-flex items-center gap-1 rounded-xl bg-indigo-600 px-3.5 py-1.5 text-xs font-bold text-white hover:bg-indigo-700 cursor-pointer"
+                    className="inline-flex items-center gap-1 rounded-xl bg-indigo-600 px-3.5 py-1.5 text-xs font-bold text-white hover:bg-indigo-700 disabled:opacity-60 cursor-pointer"
                   >
                     <Check className="h-3.5 w-3.5" />
-                    Simpan Daftar {workspace.terms.bidangSingular}
+                    {savingBidang ? 'Menyimpan...' : `Simpan Daftar ${workspace.terms.bidangSingular}`}
                   </button>
                 </div>
               </div>
@@ -602,10 +623,11 @@ export function IdeaFormModal({
                 </button>
                 <button
                   type="submit"
-                  className="inline-flex min-h-[44px] items-center gap-2 rounded-2xl bg-indigo-600 px-6 py-2.5 text-sm font-bold text-white hover:bg-indigo-700 cursor-pointer"
+                  disabled={submitting}
+                  className="inline-flex min-h-[44px] items-center gap-2 rounded-2xl bg-indigo-600 px-6 py-2.5 text-sm font-bold text-white hover:bg-indigo-700 disabled:opacity-60 cursor-pointer"
                 >
                   <Send className="h-4 w-4" />
-                  Kirim Kartu Ide
+                  {submitting ? 'Mengirim...' : 'Kirim Kartu Ide'}
                 </button>
               </div>
             </div>

@@ -4,35 +4,45 @@ import {
   ArrowRight,
   Check,
   Copy,
+  Edit3,
   FolderPlus,
   KeyRound,
   Layers,
   Link2,
+  Loader2,
   LogOut,
   Moon,
   Plus,
   Sun,
   Trash2,
   Users,
+  X,
 } from 'lucide-react';
-import { hydrateFromServer, onExternalSync } from '../../services/storageService';
+import { updateUserDisplayName } from '../../services/authService';
 import {
   WORKSPACE_TEMPLATES,
-  buildWorkspaceInviteLink,
-  createWorkspaceAsync,
-  getMemberRole,
-  getUserWorkspaces,
-  joinWorkspaceByCodeAsync,
+  createWorkspace,
+  joinWorkspaceByCode,
 } from '../../services/workspaceService';
-import { Bidang, BidangColor, User, Workspace, WorkspaceTemplateId } from '../../types/ideacard';
+import {
+  Bidang,
+  BidangColor,
+  User,
+  UserWorkspaceSummary,
+  Workspace,
+  WorkspaceTemplateId,
+} from '../../types/ideacard';
 import { BIDANG_COLOR_MAP, getRoleLabel } from '../../utils/themeUtils';
 
 interface WorkspaceSelectorProps {
   user: User;
+  workspaces: UserWorkspaceSummary[];
+  loadingWorkspaces: boolean;
+  workspacesError?: string;
   darkMode: boolean;
   initialJoinCode?: string;
   onToggleDarkMode: () => void;
-  onSelectWorkspace: (workspace: Workspace) => void;
+  onSelectWorkspace: (workspaceId: string, preloaded?: Workspace) => void;
   onLogout: () => void;
 }
 
@@ -40,44 +50,38 @@ const DEFAULT_COLORS: BidangColor[] = ['mint', 'sky', 'purple', 'orange', 'coral
 
 export function WorkspaceSelector({
   user,
+  workspaces,
+  loadingWorkspaces,
+  workspacesError = '',
   darkMode,
   initialJoinCode = '',
   onToggleDarkMode,
   onSelectWorkspace,
   onLogout,
 }: WorkspaceSelectorProps) {
-  const [workspaces, setWorkspaces] = useState<Workspace[]>(() => getUserWorkspaces(user.id));
   const [joinCode, setJoinCode] = useState(initialJoinCode);
   const [joinError, setJoinError] = useState('');
   const [joining, setJoining] = useState(false);
   const [creating, setCreating] = useState(false);
+  const [createError, setCreateError] = useState('');
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [showCreate, setShowCreate] = useState(false);
 
-  useEffect(() => {
-    let active = true;
-    const sync = () => {
-      hydrateFromServer().then(() => {
-        if (active) setWorkspaces(getUserWorkspaces(user.id));
-      });
-    };
-    sync();
-    const unsubscribe = onExternalSync(() => {
-      setWorkspaces(getUserWorkspaces(user.id));
-    });
-    window.addEventListener('focus', sync);
-    return () => {
-      active = false;
-      unsubscribe();
-      window.removeEventListener('focus', sync);
-    };
-  }, [user.id]);
+  // Edit nama tampilan pengguna
+  const [editingName, setEditingName] = useState(false);
+  const [nameDraft, setNameDraft] = useState(user.displayName || user.username);
+  const [savingName, setSavingName] = useState(false);
+  const [nameError, setNameError] = useState('');
 
   useEffect(() => {
     if (initialJoinCode) {
       setJoinCode(initialJoinCode);
     }
   }, [initialJoinCode]);
+
+  useEffect(() => {
+    setNameDraft(user.displayName || user.username);
+  }, [user.displayName, user.username]);
 
   // Create form state
   const [templateId, setTemplateId] = useState<WorkspaceTemplateId>('kelas');
@@ -120,6 +124,19 @@ export function WorkspaceSelector({
     setDraftBidangList(next);
   }
 
+  async function handleSaveDisplayName(e: React.FormEvent) {
+    e.preventDefault();
+    setNameError('');
+    setSavingName(true);
+    const res = await updateUserDisplayName(user.id, nameDraft);
+    setSavingName(false);
+    if ('error' in res) {
+      setNameError(res.error);
+      return;
+    }
+    setEditingName(false);
+  }
+
   async function handleJoinSubmit(e: React.FormEvent) {
     e.preventDefault();
     setJoinError('');
@@ -128,18 +145,18 @@ export function WorkspaceSelector({
       return;
     }
     setJoining(true);
-    const res = await joinWorkspaceByCodeAsync({ code: joinCode, user });
+    const res = await joinWorkspaceByCode({ code: joinCode, user });
     setJoining(false);
     if ('error' in res) {
       setJoinError(res.error);
       return;
     }
-    setWorkspaces(getUserWorkspaces(user.id));
-    onSelectWorkspace(res.workspace);
+    onSelectWorkspace(res.workspace.id, res.workspace);
   }
 
   async function handleCreateSubmit(e: React.FormEvent) {
     e.preventDefault();
+    setCreateError('');
     if (!wsName.trim() || creating) return;
     setCreating(true);
     const cleanedBidang = draftBidangList
@@ -148,7 +165,7 @@ export function WorkspaceSelector({
         name: b.name.trim() || `${bidangTerm || 'Bidang'} ${i + 1}`,
       }))
       .filter((b) => b.name.length > 0);
-    const created = await createWorkspaceAsync({
+    const res = await createWorkspace({
       name: wsName,
       description: wsDesc,
       templateId,
@@ -161,9 +178,14 @@ export function WorkspaceSelector({
       customBidangList: cleanedBidang,
     });
     setCreating(false);
-    setWorkspaces(getUserWorkspaces(user.id));
-    onSelectWorkspace(created);
+    if ('error' in res) {
+      setCreateError(res.error);
+      return;
+    }
+    onSelectWorkspace(res.workspace.id, res.workspace);
   }
+
+  const origin = typeof window !== 'undefined' ? window.location.origin : '';
 
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
@@ -173,9 +195,53 @@ export function WorkspaceSelector({
             Idea<span className="text-indigo-600 dark:text-indigo-400">Card</span>
           </div>
           <div className="flex items-center gap-3">
-            <span className="hidden sm:inline text-xs font-semibold text-slate-500 dark:text-slate-400">
-              Masuk sebagai <strong className="text-slate-800 dark:text-slate-200">{user.displayName || user.username}</strong>
-            </span>
+            {editingName ? (
+              <form onSubmit={handleSaveDisplayName} className="flex items-center gap-1.5">
+                <input
+                  type="text"
+                  value={nameDraft}
+                  onChange={(e) => setNameDraft(e.target.value)}
+                  className="w-36 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-semibold text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-white"
+                  placeholder="Nama tampilan"
+                />
+                <button
+                  type="submit"
+                  disabled={savingName}
+                  className="rounded-lg bg-indigo-600 px-2.5 py-1 text-xs font-bold text-white cursor-pointer"
+                >
+                  {savingName ? '...' : 'Simpan'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEditingName(false);
+                    setNameError('');
+                    setNameDraft(user.displayName || user.username);
+                  }}
+                  className="p-1 text-slate-400 hover:text-slate-600 cursor-pointer"
+                  aria-label="Batal ubah nama"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </form>
+            ) : (
+              <div className="hidden sm:flex items-center gap-1.5 text-xs font-semibold text-slate-500 dark:text-slate-400">
+                <span>
+                  Masuk sebagai{' '}
+                  <strong className="text-slate-800 dark:text-slate-200">
+                    {user.displayName || user.username}
+                  </strong>
+                </span>
+                <button
+                  type="button"
+                  title="Ubah nama tampilan"
+                  onClick={() => setEditingName(true)}
+                  className="rounded-md p-1 text-slate-400 hover:text-indigo-600 cursor-pointer"
+                >
+                  <Edit3 className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            )}
             <button
               type="button"
               onClick={onToggleDarkMode}
@@ -194,6 +260,11 @@ export function WorkspaceSelector({
             </button>
           </div>
         </div>
+        {nameError && (
+          <div className="mx-auto max-w-5xl px-4 pb-2 text-xs font-bold text-rose-600 sm:px-6">
+            {nameError}
+          </div>
+        )}
       </header>
 
       <main className="mx-auto max-w-5xl px-4 py-8 sm:px-6">
@@ -228,10 +299,17 @@ export function WorkspaceSelector({
                   Buat Ruang Kerja Baru
                 </h2>
                 <p className="text-xs text-slate-500 dark:text-slate-400">
-                  Pilih template bawaan — seluruh bidang, istilah, dan warna tetap bisa kamu ubah kapan saja.
+                  Pilih template bawaan — kode gabung unik akan dibuat otomatis dan seluruh bidang tetap bisa diubah kapan saja.
                 </p>
               </div>
             </div>
+
+            {createError && (
+              <div className="flex items-start gap-2 rounded-2xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs text-rose-800 dark:border-rose-900/50 dark:bg-rose-950/40 dark:text-rose-200">
+                <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" />
+                <span>{createError}</span>
+              </div>
+            )}
 
             <div>
               <label className="block text-sm font-bold text-slate-800 dark:text-slate-200 mb-3">
@@ -438,31 +516,43 @@ export function WorkspaceSelector({
                 Ruang yang Kamu Ikuti ({workspaces.length})
               </h2>
 
-              {workspaces.length === 0 ? (
+              {workspacesError && (
+                <div className="flex items-start gap-2 rounded-2xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs text-rose-800 dark:border-rose-900/50 dark:bg-rose-950/40 dark:text-rose-200">
+                  <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" />
+                  <span>{workspacesError}</span>
+                </div>
+              )}
+
+              {loadingWorkspaces ? (
+                <div className="flex items-center justify-center gap-2 rounded-3xl border border-slate-200 bg-white p-10 text-sm font-semibold text-slate-500 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-400">
+                  <Loader2 className="h-4 w-4 animate-spin text-indigo-600" />
+                  <span>Memuat daftar ruangmu...</span>
+                </div>
+              ) : workspaces.length === 0 ? (
                 <div className="rounded-3xl border border-dashed border-slate-300 bg-white p-8 text-center dark:border-slate-700 dark:bg-slate-900">
                   <Users className="mx-auto h-10 w-10 text-slate-400" />
                   <h3 className="mt-3 font-display text-base font-bold text-slate-900 dark:text-white">
                     Kamu belum tergabung di ruang mana pun
                   </h3>
                   <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">
-                    Masukkan kode ruang di sebelah kanan (misal <code className="font-mono font-bold">OSIS-SMA1</code> atau{' '}
-                    <code className="font-mono font-bold">KELAS-11A</code>) atau buat ruang baru.
+                    Masukkan kode ruang di sebelah kanan dari admin ruangmu atau klik{' '}
+                    <strong>Buat Ruang Baru</strong> di atas.
                   </p>
                 </div>
               ) : (
                 <div className="grid gap-4 sm:grid-cols-2">
                   {workspaces.map((ws) => {
-                    const role = getMemberRole(ws, user.id);
-                    const codeCopied = copiedId === `code:${ws.id}`;
-                    const linkCopied = copiedId === `link:${ws.id}`;
+                    const codeCopied = copiedId === `code:${ws.workspaceId}`;
+                    const linkCopied = copiedId === `link:${ws.workspaceId}`;
+                    const inviteUrl = `${origin}/?kode=${encodeURIComponent(ws.joinCode)}`;
                     return (
                       <div
-                        key={ws.id}
+                        key={ws.workspaceId}
                         className="group flex flex-col justify-between rounded-3xl border border-slate-200 bg-white p-5 shadow-sm hover:border-indigo-400 hover:shadow-md dark:border-slate-800 dark:bg-slate-900 dark:hover:border-indigo-600 transition-all"
                       >
                         <button
                           type="button"
-                          onClick={() => onSelectWorkspace(ws)}
+                          onClick={() => onSelectWorkspace(ws.workspaceId)}
                           className="text-left cursor-pointer"
                         >
                           <div className="flex items-start justify-between gap-2">
@@ -479,12 +569,12 @@ export function WorkspaceSelector({
                         <div className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-3 text-xs font-semibold text-slate-500 dark:border-slate-800 dark:text-slate-400">
                           <div className="flex flex-wrap items-center gap-1.5">
                             <span className="text-indigo-600 dark:text-indigo-400">
-                              {role ? getRoleLabel(role) : 'Anggota'}
+                              {getRoleLabel(ws.role)}
                             </span>
                             <span aria-hidden="true">·</span>
-                            <span className="tabular-nums">{ws.members.length} anggota</span>
-                            <span aria-hidden="true">·</span>
-                            <span className="font-mono text-slate-700 dark:text-slate-200">{ws.joinCode}</span>
+                            <span className="font-mono text-slate-700 dark:text-slate-200">
+                              {ws.joinCode}
+                            </span>
                           </div>
                           <div className="flex items-center gap-1">
                             <button
@@ -492,25 +582,33 @@ export function WorkspaceSelector({
                               title="Salin kode ruang"
                               onClick={() => {
                                 navigator.clipboard?.writeText(ws.joinCode);
-                                setCopiedId(`code:${ws.id}`);
+                                setCopiedId(`code:${ws.workspaceId}`);
                                 setTimeout(() => setCopiedId(null), 1800);
                               }}
                               className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-bold text-slate-600 hover:bg-slate-100 hover:text-indigo-600 dark:text-slate-300 dark:hover:bg-slate-800 cursor-pointer whitespace-nowrap shrink-0"
                             >
-                              {codeCopied ? <Check className="h-3 w-3 text-emerald-600" /> : <Copy className="h-3 w-3" />}
+                              {codeCopied ? (
+                                <Check className="h-3 w-3 text-emerald-600" />
+                              ) : (
+                                <Copy className="h-3 w-3" />
+                              )}
                               {codeCopied ? 'Tersalin' : 'Kode'}
                             </button>
                             <button
                               type="button"
-                              title="Salin tautan undangan publik"
+                              title="Salin tautan undangan"
                               onClick={() => {
-                                navigator.clipboard?.writeText(buildWorkspaceInviteLink(ws));
-                                setCopiedId(`link:${ws.id}`);
+                                navigator.clipboard?.writeText(inviteUrl);
+                                setCopiedId(`link:${ws.workspaceId}`);
                                 setTimeout(() => setCopiedId(null), 1800);
                               }}
                               className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-bold text-indigo-600 hover:bg-indigo-50 dark:text-indigo-400 dark:hover:bg-indigo-950/40 cursor-pointer whitespace-nowrap shrink-0"
                             >
-                              {linkCopied ? <Check className="h-3 w-3 text-emerald-600" /> : <Link2 className="h-3 w-3" />}
+                              {linkCopied ? (
+                                <Check className="h-3 w-3 text-emerald-600" />
+                              ) : (
+                                <Link2 className="h-3 w-3" />
+                              )}
                               {linkCopied ? 'Tautan Tersalin' : 'Tautan'}
                             </button>
                           </div>
@@ -531,7 +629,8 @@ export function WorkspaceSelector({
                 </h2>
               </div>
               <p className="mt-1.5 text-xs leading-relaxed text-slate-600 dark:text-slate-400">
-                Punya kode undangan dari ketua kelas, pengurus OSIS, atau koordinator tim? Masukkan di sini.
+                Punya kode undangan dari ketua kelas, pengurus OSIS, atau admin ruang? Masukkan kodenya
+                (tidak peka huruf besar/kecil) atau tempel tautan undangan di sini.
               </p>
 
               <form onSubmit={handleJoinSubmit} className="mt-4 space-y-3">
@@ -542,8 +641,8 @@ export function WorkspaceSelector({
                     setJoinCode(e.target.value);
                     if (joinError) setJoinError('');
                   }}
-                  placeholder="Contoh: OSIS-SMA1 atau tempel tautan ruang"
-                  className="w-full rounded-xl border border-slate-300 bg-white px-4 py-2.5 font-mono text-sm text-slate-900 focus:border-indigo-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-white"
+                  placeholder="Contoh: A7K9M2P atau ?kode=..."
+                  className="w-full rounded-xl border border-slate-300 bg-white px-4 py-2.5 font-mono text-sm uppercase text-slate-900 focus:border-indigo-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-white"
                 />
                 {joinError && (
                   <div className="flex items-start gap-2 rounded-xl bg-rose-50 p-3 text-xs text-rose-700 dark:bg-rose-950/40 dark:text-rose-200">
@@ -559,24 +658,6 @@ export function WorkspaceSelector({
                   {joining ? 'Memeriksa kode...' : 'Gabung Ruang'}
                 </button>
               </form>
-
-              <div className="mt-5 border-t border-slate-100 pt-4 dark:border-slate-800">
-                <p className="text-xs font-bold text-slate-700 dark:text-slate-300">
-                  Kode Ruang Contoh Siap Pakai:
-                </p>
-                <div className="mt-2 flex flex-wrap gap-2">
-                  {['OSIS-SMA1', 'KELAS-11A'].map((sample) => (
-                    <button
-                      key={sample}
-                      type="button"
-                      onClick={() => setJoinCode(sample)}
-                      className="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 font-mono text-xs font-semibold text-slate-700 hover:border-indigo-300 hover:text-indigo-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 cursor-pointer"
-                    >
-                      {sample}
-                    </button>
-                  ))}
-                </div>
-              </div>
             </div>
           </div>
         )}

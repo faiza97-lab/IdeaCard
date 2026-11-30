@@ -12,21 +12,20 @@ export type WorkspaceTemplateId =
 export type AccentTheme = 'indigo' | 'sky' | 'emerald' | 'amber' | 'rose';
 
 export interface User {
-  id: string;
-  username: string;
-  displayName?: string;
-  passwordHash: string;
-  passwordSalt: string;
-  recoveryCodeHash: string;
-  internalAuthEmail: string; // e.g., username@ideacard.app (kept internal for Firebase swap)
+  id: string; // Firebase Auth UID
+  username: string; // Display handle / email prefix untuk kompatibilitas tampilan
+  email: string;
+  displayName: string;
+  photoURL?: string;
   createdAt: string;
-  mustChangePassword?: boolean;
 }
 
 export interface WorkspaceMember {
-  userId: string;
+  userId: string; // Firebase Auth UID
   username: string;
   displayName: string;
+  email?: string;
+  photoURL?: string;
   role: WorkspaceRole;
   bidangId?: string;
   joinedAt: string;
@@ -58,16 +57,16 @@ export interface BidangProposal {
 }
 
 export interface WorkspaceTerms {
-  programSingular: string; // e.g. "Program", "Proker", "Proyek"
+  programSingular: string;
   programPlural: string;
-  bidangSingular: string; // e.g. "Bidang", "Sekbid", "Divisi", "Kelompok"
-  memberSingular: string; // e.g. "Anggota", "Siswa", "Pengurus"
-  meetingName: string; // e.g. "Rapat", "Musyawarah", "Forum Kelas"
+  bidangSingular: string;
+  memberSingular: string;
+  meetingName: string;
 }
 
 export interface Period {
   id: string;
-  name: string; // e.g. "Semester Ganjil 2026/2027"
+  name: string;
   startDate: string;
   endDate: string;
   isActive: boolean;
@@ -79,6 +78,7 @@ export interface Workspace {
   name: string;
   description: string;
   joinCode: string;
+  ownerUid: string;
   templateId: WorkspaceTemplateId;
   accentTheme: AccentTheme;
   isPublicLinkEnabled: boolean;
@@ -91,6 +91,15 @@ export interface Workspace {
   activePeriodId: string;
   members: WorkspaceMember[];
   createdAt: string;
+}
+
+export interface UserWorkspaceSummary {
+  workspaceId: string;
+  name: string;
+  description: string;
+  joinCode: string;
+  role: WorkspaceRole;
+  joinedAt: string;
 }
 
 export type IdeaStatus =
@@ -140,14 +149,14 @@ export interface Idea {
   estimatedBenefit: string;
   isAnonymous: boolean;
   showAuthorNameInPublic: boolean;
-  authorId: string | null; // null if anonymous (stored in separate anon vault)
-  authorDisplayName: string; // "Anonim" if anonymous
+  authorId: string | null; // null jika anonim (authorUid disimpan di private_authors/{ideaId})
+  authorDisplayName: string;
   wantOralDiscussion: boolean;
   status: IdeaStatus;
   statusReason?: string;
   moderationStatus: ModerationStatus;
-  themeGroup: string; // Cluster/theme for drag-and-drop grouping board
-  votes: string[]; // array of userIds
+  themeGroup: string;
+  votes: string[]; // array of user UIDs
   additions: IdeaAddition[];
   comments: IdeaComment[];
   linkedProgramId?: string;
@@ -155,12 +164,12 @@ export interface Idea {
   updatedAt: string;
 }
 
-// Separate vault for anonymous author mapping — only accessible by Admin when violation report exists
 export interface AnonymousVaultEntry {
   ideaId: string;
   workspaceId: string;
-  authorId: string;
-  authorUsername: string;
+  authorUid: string;
+  authorName: string;
+  authorEmail?: string;
   createdAt: string;
 }
 
@@ -183,8 +192,8 @@ export interface ReflectionEntry {
   workspaceId: string;
   userId: string;
   ideaId: string;
-  comfortScore: number; // 1-5: "Saya nyaman menyampaikan ide"
-  safetyScore: number; // 1-5: "Saya tidak takut diejek"
+  comfortScore: number;
+  safetyScore: number;
   createdAt: string;
 }
 
@@ -220,7 +229,7 @@ export interface ProgramTask {
   id: string;
   title: string;
   picName: string;
-  dueDate: string; // YYYY-MM-DD
+  dueDate: string;
   done: boolean;
 }
 
@@ -236,7 +245,7 @@ export interface PostActivityEvaluation {
   whatWorked: string;
   obstacles: string;
   recommendations: string;
-  satisfactionScore: number; // 1-5
+  satisfactionScore: number;
   evaluatedAt: string;
 }
 
@@ -249,8 +258,8 @@ export interface Program {
   background: string;
   objective: string;
   targetAudience: string;
-  scheduleDate: string; // YYYY-MM-DD
-  endDate: string; // YYYY-MM-DD
+  scheduleDate: string;
+  endDate: string;
   budgetPlanned: number;
   budgetRealized: number;
   picName: string;
@@ -269,7 +278,7 @@ export interface Program {
 export interface MonthlyMonevNote {
   id: string;
   workspaceId: string;
-  monthKey: string; // YYYY-MM
+  monthKey: string;
   evaluationSummary: string;
   followUpPlan: string;
   updatedBy: string;

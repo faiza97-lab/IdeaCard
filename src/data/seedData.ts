@@ -1,119 +1,30 @@
+import { doc, writeBatch } from 'firebase/firestore';
 import {
-  AnonymousVaultEntry,
-  AppNotification,
+  OperationType,
+  db,
+  generateId,
+  logFirestoreError,
+  translateFirebaseError,
+} from '../firebase';
+import {
   Idea,
-  MonthlyMonevNote,
   Program,
-  ReflectionEntry,
   User,
-  ViolationReport,
   Workspace,
 } from '../types/ideacard';
-import {
-  STORAGE_KEYS,
-  hashSecret,
-  mapUsernameToInternalEmail,
-  readStorage,
-  writeStorage,
-} from '../services/storageService';
 
-export const DEMO_PASSWORD = 'ideacard123';
-
-export const DEMO_ACCOUNT_PREVIEWS = [
-  {
-    username: 'rafli_admin',
-    displayName: 'Rafli Pratama (Ketua OSIS)',
-    roleLabel: 'Pemilik / Admin',
-    workspaceHint: 'OSIS SMA Nusantara & Kelas XI-A',
-  },
-  {
-    username: 'salsa_inti',
-    displayName: 'Salsaabila Putri (Sekbid Seni)',
-    roleLabel: 'Pengelola / Anggota Inti',
-    workspaceHint: 'OSIS SMA Nusantara',
-  },
-  {
-    username: 'nadia_siswa',
-    displayName: 'Nadia Kusuma (Siswa XI-A)',
-    roleLabel: 'Anggota / Siswa',
-    workspaceHint: 'OSIS SMA Nusantara & Kelas XI-A',
-  },
-  {
-    username: 'pak_hendra',
-    displayName: 'Hendra Wijaya, S.Pd (Pembina)',
-    roleLabel: 'Pengamat / Pembina',
-    workspaceHint: 'OSIS SMA Nusantara & Kelas XI-A',
-  },
-];
-
-export async function ensureSeedData(): Promise<void> {
-  const alreadySeeded = readStorage<boolean>(STORAGE_KEYS.SEEDED, false);
-  const existingWorkspaces = readStorage<Workspace[]>(STORAGE_KEYS.WORKSPACES, []);
-  if (alreadySeeded || existingWorkspaces.length > 0) return;
-
-  const salt = 'seed_salt_2026';
-  const passwordHash = await hashSecret(DEMO_PASSWORD, salt);
-  const recoveryCodeHash = await hashSecret('IC-DEMO-2026', salt);
-
-  const users: User[] = [
-    {
-      id: 'usr_rafli',
-      username: 'rafli_admin',
-      displayName: 'Rafli Pratama',
-      passwordHash,
-      passwordSalt: salt,
-      recoveryCodeHash,
-      internalAuthEmail: mapUsernameToInternalEmail('rafli_admin'),
-      createdAt: '2026-08-01T08:00:00.000Z',
-    },
-    {
-      id: 'usr_salsa',
-      username: 'salsa_inti',
-      displayName: 'Salsaabila Putri',
-      passwordHash,
-      passwordSalt: salt,
-      recoveryCodeHash,
-      internalAuthEmail: mapUsernameToInternalEmail('salsa_inti'),
-      createdAt: '2026-08-01T08:10:00.000Z',
-    },
-    {
-      id: 'usr_nadia',
-      username: 'nadia_siswa',
-      displayName: 'Nadia Kusuma',
-      passwordHash,
-      passwordSalt: salt,
-      recoveryCodeHash,
-      internalAuthEmail: mapUsernameToInternalEmail('nadia_siswa'),
-      createdAt: '2026-08-02T09:00:00.000Z',
-    },
-    {
-      id: 'usr_bima',
-      username: 'bima_kelas',
-      displayName: 'Bima Mahendra',
-      passwordHash,
-      passwordSalt: salt,
-      recoveryCodeHash,
-      internalAuthEmail: mapUsernameToInternalEmail('bima_kelas'),
-      createdAt: '2026-08-02T09:30:00.000Z',
-    },
-    {
-      id: 'usr_hendra',
-      username: 'pak_hendra',
-      displayName: 'Hendra Wijaya, S.Pd',
-      passwordHash,
-      passwordSalt: salt,
-      recoveryCodeHash,
-      internalAuthEmail: mapUsernameToInternalEmail('pak_hendra'),
-      createdAt: '2026-08-01T07:30:00.000Z',
-    },
-  ];
-
-  const wsOsis: Workspace = {
-    id: 'ws_osis_sma',
+export function getGuestSampleData(): {
+  workspace: Workspace;
+  ideas: Idea[];
+  programs: Program[];
+} {
+  const workspace: Workspace = {
+    id: 'ws_osis_sma_tamu',
     name: 'OSIS SMA Nusantara',
     description:
       'Kotak ide kolaboratif seluruh siswa SMA Nusantara untuk menampung aspirasi sebelum rapat pleno OSIS.',
-    joinCode: 'OSIS-SMA1',
+    joinCode: 'CONTOH1',
+    ownerUid: 'tamu_owner',
     templateId: 'osis_sma',
     accentTheme: 'indigo',
     isPublicLinkEnabled: true,
@@ -154,7 +65,6 @@ export async function ensureSeedData(): Promise<void> {
         color: 'orange',
         icon: 'Palette',
         picName: 'Salsaabila Putri',
-        picUserId: 'usr_salsa',
       },
       {
         id: 'bdg_humas',
@@ -189,26 +99,18 @@ export async function ensureSeedData(): Promise<void> {
         endDate: '2026-12-20',
         isActive: true,
       },
-      {
-        id: 'prd_osis_2025',
-        name: 'Semester Genap 2025/2026 (Arsip)',
-        startDate: '2026-01-10',
-        endDate: '2026-06-20',
-        isActive: false,
-        archivedAt: '2026-06-25T12:00:00.000Z',
-      },
     ],
     activePeriodId: 'prd_osis_2026',
     members: [
       {
-        userId: 'usr_rafli',
+        userId: 'tamu_owner',
         username: 'rafli_admin',
         displayName: 'Rafli Pratama',
         role: 'admin',
         joinedAt: '2026-08-01T08:00:00.000Z',
       },
       {
-        userId: 'usr_salsa',
+        userId: 'tamu_salsa',
         username: 'salsa_inti',
         displayName: 'Salsaabila Putri',
         role: 'pengelola',
@@ -216,137 +118,20 @@ export async function ensureSeedData(): Promise<void> {
         joinedAt: '2026-08-01T08:15:00.000Z',
       },
       {
-        userId: 'usr_nadia',
+        userId: 'tamu_nadia',
         username: 'nadia_siswa',
         displayName: 'Nadia Kusuma',
         role: 'anggota',
         joinedAt: '2026-08-02T09:05:00.000Z',
       },
-      {
-        userId: 'usr_bima',
-        username: 'bima_kelas',
-        displayName: 'Bima Mahendra',
-        role: 'anggota',
-        joinedAt: '2026-08-02T09:35:00.000Z',
-      },
-      {
-        userId: 'usr_hendra',
-        username: 'pak_hendra',
-        displayName: 'Hendra Wijaya, S.Pd',
-        role: 'pengamat',
-        joinedAt: '2026-08-01T07:35:00.000Z',
-      },
     ],
     createdAt: '2026-08-01T08:00:00.000Z',
   };
 
-  const wsKelas: Workspace = {
-    id: 'ws_kelas_11a',
-    name: 'Kelas XI-A Merdeka',
-    description:
-      'Ruang aman bagi seluruh siswa XI-A untuk mengusulkan kesepakatan kelas, jadwal piket adil, dan kegiatan kebersamaan.',
-    joinCode: 'KELAS-11A',
-    templateId: 'kelas',
-    accentTheme: 'emerald',
-    isPublicLinkEnabled: true,
-    activePrompt:
-      'Apa kebiasaan kecil yang bisa membuat kelas XI-A lebih kompak dan nyaman untuk belajar?',
-    terms: {
-      programSingular: 'Agenda',
-      programPlural: 'Agenda Kelas',
-      bidangSingular: 'Seksi',
-      memberSingular: 'Siswa',
-      meetingName: 'Forum Kelas',
-    },
-    bidangList: [
-      {
-        id: 'bdg_k_piket',
-        name: 'Kebersihan & Piket',
-        color: 'mint',
-        icon: 'Sparkles',
-        picName: 'Nadia Kusuma',
-        picUserId: 'usr_nadia',
-      },
-      {
-        id: 'bdg_k_belajar',
-        name: 'Belajar & Tugas',
-        color: 'purple',
-        icon: 'BookOpen',
-        picName: 'Bima Mahendra',
-      },
-      {
-        id: 'bdg_k_kas',
-        name: 'Kas & Perlengkapan',
-        color: 'amber',
-        icon: 'Wallet',
-        picName: 'Rafli Pratama',
-      },
-      {
-        id: 'bdg_k_acara',
-        name: 'Acara & Kebersamaan',
-        color: 'coral',
-        icon: 'Users',
-        picName: 'Salsaabila Putri',
-      },
-    ],
-    categories: ['Pertanyaan', 'Solusi', 'Pendapat', 'Usul Aturan'],
-    statuses: [
-      'Baru',
-      'Dikelompokkan',
-      'Dibahas',
-      'Disetujui',
-      'Dijadikan Program',
-      'Ditunda',
-      'Ditolak',
-    ],
-    periods: [
-      {
-        id: 'prd_kelas_2026',
-        name: 'Semester Ganjil 2026/2027',
-        startDate: '2026-07-15',
-        endDate: '2026-12-20',
-        isActive: true,
-      },
-    ],
-    activePeriodId: 'prd_kelas_2026',
-    members: [
-      {
-        userId: 'usr_rafli',
-        username: 'rafli_admin',
-        displayName: 'Rafli Pratama',
-        role: 'admin',
-        joinedAt: '2026-08-01T08:00:00.000Z',
-      },
-      {
-        userId: 'usr_nadia',
-        username: 'nadia_siswa',
-        displayName: 'Nadia Kusuma',
-        role: 'pengelola',
-        bidangId: 'bdg_k_piket',
-        joinedAt: '2026-08-02T09:10:00.000Z',
-      },
-      {
-        userId: 'usr_bima',
-        username: 'bima_kelas',
-        displayName: 'Bima Mahendra',
-        role: 'anggota',
-        joinedAt: '2026-08-02T09:40:00.000Z',
-      },
-      {
-        userId: 'usr_hendra',
-        username: 'pak_hendra',
-        displayName: 'Hendra Wijaya, S.Pd',
-        role: 'pengamat',
-        joinedAt: '2026-08-02T10:00:00.000Z',
-      },
-    ],
-    createdAt: '2026-08-02T08:00:00.000Z',
-  };
-
   const ideas: Idea[] = [
     {
-      id: 'idea_1',
-      workspaceId: 'ws_osis_sma',
+      id: 'sample_idea_1',
+      workspaceId: workspace.id,
       periodId: 'prd_osis_2026',
       title: 'Sudut Baca Santai & Tukar Buku di Selasar Perpustakaan',
       content:
@@ -354,7 +139,8 @@ export async function ensureSeedData(): Promise<void> {
       category: 'Solusi',
       bidangId: 'bdg_akademik',
       proposalType: 'program',
-      estimatedBenefit: 'Meningkatkan minat baca tanpa terasa kaku dan memanfaatkan buku lama yang menumpuk di rumah.',
+      estimatedBenefit:
+        'Meningkatkan minat baca tanpa terasa kaku dan memanfaatkan buku lama yang menumpuk di rumah.',
       isAnonymous: true,
       showAuthorNameInPublic: true,
       authorId: null,
@@ -363,37 +149,40 @@ export async function ensureSeedData(): Promise<void> {
       status: 'Dijadikan Program',
       moderationStatus: 'disetujui',
       themeGroup: 'Literasi & Ruang Nyaman',
-      votes: ['usr_rafli', 'usr_salsa', 'usr_bima', 'usr_hendra'],
-      linkedProgramId: 'prg_1',
+      votes: ['tamu_owner', 'tamu_salsa', 'tamu_nadia', 'tamu_bima'],
+      linkedProgramId: 'sample_prg_1',
       additions: [
         {
-          id: 'add_1',
-          ideaId: 'idea_1',
-          authorId: 'usr_salsa',
+          id: 'sample_add_1',
+          ideaId: 'sample_idea_1',
+          authorId: 'tamu_salsa',
           authorDisplay: 'Salsaabila Putri',
           isAnonymous: false,
-          content: 'Tambahan ide: kita bisa buat sistem kupon "1 Buku Masuk = 1 Kupon Tukar" supaya jumlah buku selalu terjaga.',
+          content:
+            'Tambahan ide: kita bisa buat sistem kupon "1 Buku Masuk = 1 Kupon Tukar" supaya jumlah buku selalu terjaga.',
           createdAt: '2026-09-12T10:20:00.000Z',
         },
         {
-          id: 'add_2',
-          ideaId: 'idea_1',
-          authorId: 'usr_bima',
+          id: 'sample_add_2',
+          ideaId: 'sample_idea_1',
+          authorId: 'tamu_bima',
           authorDisplay: 'Pengembang Anonim',
           isAnonymous: true,
-          content: 'Setuju! Bisa ditambah kotak saran judul buku yang paling diinginkan siswa untuk pengadaan perpustakaan berikutnya.',
+          content:
+            'Setuju! Bisa ditambah kotak saran judul buku yang paling diinginkan siswa untuk pengadaan perpustakaan berikutnya.',
           createdAt: '2026-09-13T14:05:00.000Z',
         },
       ],
       comments: [
         {
-          id: 'cmt_1',
-          ideaId: 'idea_1',
-          authorId: 'usr_hendra',
+          id: 'sample_cmt_1',
+          ideaId: 'sample_idea_1',
+          authorId: 'tamu_hendra',
           authorDisplay: 'Hendra Wijaya, S.Pd',
           authorRole: 'pengamat',
           isAdvisorNote: true,
-          content: 'Catatan Pembina: Ibu Pustakawan sangat mendukung konsep rak tukar buku ini selama ada piket penataan mingguan.',
+          content:
+            'Catatan Pembina: Ibu Pustakawan sangat mendukung konsep rak tukar buku ini selama ada piket penataan mingguan.',
           moderationStatus: 'disetujui',
           createdAt: '2026-09-14T09:00:00.000Z',
         },
@@ -402,34 +191,35 @@ export async function ensureSeedData(): Promise<void> {
       updatedAt: '2026-09-15T11:00:00.000Z',
     },
     {
-      id: 'idea_2',
-      workspaceId: 'ws_osis_sma',
+      id: 'sample_idea_2',
+      workspaceId: workspace.id,
       periodId: 'prd_osis_2026',
       title: 'Jumat Akustik & Panggung Ekspresi Siswa Pemalu',
       content:
-        'Selama ini yang tampil di acara sekolah hanya band yang sudah terkenal. Bagaimana kalau dibuat sesi 20 menit setiap dua minggu sekali saat istirahat kedua untuk solo gitar, puisi, atau stand-up ringan dengan sistem daftar tanpa audisi berat?',
+        'Selama ini yang tampil di acara sekolah hanya band yang sudah terkenal. Bagaimana kalau dibuat sesi 20 menit setiap dua minggu sekali saat istirahat kedua untuk solo gitar, puisi, atau stand-up ringan tanpa audisi berat?',
       category: 'Solusi',
       bidangId: 'bdg_seni',
       proposalType: 'acara',
       estimatedBenefit: 'Memberi panggung ramah bagi siswa yang ingin mencoba tampil tanpa tekanan kompetisi.',
       isAnonymous: false,
       showAuthorNameInPublic: true,
-      authorId: 'usr_nadia',
+      authorId: 'tamu_nadia',
       authorDisplayName: 'Nadia Kusuma',
       wantOralDiscussion: true,
       status: 'Dijadikan Program',
       moderationStatus: 'disetujui',
       themeGroup: 'Kreativitas & Apresiasi Siswa',
-      votes: ['usr_rafli', 'usr_salsa', 'usr_nadia'],
-      linkedProgramId: 'prg_2',
+      votes: ['tamu_owner', 'tamu_salsa', 'tamu_nadia'],
+      linkedProgramId: 'sample_prg_2',
       additions: [
         {
-          id: 'add_3',
-          ideaId: 'idea_2',
-          authorId: 'usr_rafli',
+          id: 'sample_add_3',
+          ideaId: 'sample_idea_2',
+          authorId: 'tamu_owner',
           authorDisplay: 'Rafli Pratama',
           isAnonymous: false,
-          content: 'Tambahan: Sekbid Humas bisa siapkan mikrofon dan kotak apresiasi kertas biar penonton menulis pujian tulus untuk penampil.',
+          content:
+            'Tambahan: Sekbid Humas bisa siapkan mikrofon dan kotak apresiasi kertas biar penonton menulis pujian tulus untuk penampil.',
           createdAt: '2026-10-03T11:15:00.000Z',
         },
       ],
@@ -438,8 +228,8 @@ export async function ensureSeedData(): Promise<void> {
       updatedAt: '2026-10-05T15:00:00.000Z',
     },
     {
-      id: 'idea_3',
-      workspaceId: 'ws_osis_sma',
+      id: 'sample_idea_3',
+      workspaceId: workspace.id,
       periodId: 'prd_osis_2026',
       title: 'Stasiun Isi Ulang Air Minum & Bank Botol Guna Ulang',
       content:
@@ -456,15 +246,16 @@ export async function ensureSeedData(): Promise<void> {
       status: 'Dibahas',
       moderationStatus: 'disetujui',
       themeGroup: 'Sekolah Hijau & Fasilitas',
-      votes: ['usr_rafli', 'usr_nadia', 'usr_salsa', 'usr_bima', 'usr_hendra'],
+      votes: ['tamu_owner', 'tamu_nadia', 'tamu_salsa', 'tamu_bima', 'tamu_hendra'],
       additions: [
         {
-          id: 'add_4',
-          ideaId: 'idea_3',
-          authorId: 'usr_nadia',
+          id: 'sample_add_4',
+          ideaId: 'sample_idea_3',
+          authorId: 'tamu_nadia',
           authorDisplay: 'Nadia Kusuma',
           isAnonymous: false,
-          content: 'Bisa kerja sama dengan piket Sekbid Lingkungan untuk cek kebersihan keran dispenser setiap pagi dan siang.',
+          content:
+            'Bisa kerja sama dengan piket Sekbid Lingkungan untuk cek kebersihan keran dispenser setiap pagi dan siang.',
           createdAt: '2026-10-20T12:10:00.000Z',
         },
       ],
@@ -473,8 +264,8 @@ export async function ensureSeedData(): Promise<void> {
       updatedAt: '2026-10-22T10:00:00.000Z',
     },
     {
-      id: 'idea_4',
-      workspaceId: 'ws_osis_sma',
+      id: 'sample_idea_4',
+      workspaceId: workspace.id,
       periodId: 'prd_osis_2026',
       title: 'Kapan Jadwal Perbaikan Loker Parkir Sepeda & Helm?',
       content:
@@ -491,15 +282,15 @@ export async function ensureSeedData(): Promise<void> {
       status: 'Disetujui',
       moderationStatus: 'disetujui',
       themeGroup: 'Sekolah Hijau & Fasilitas',
-      votes: ['usr_nadia', 'usr_bima'],
+      votes: ['tamu_nadia', 'tamu_bima'],
       additions: [],
       comments: [],
       createdAt: '2026-11-02T07:50:00.000Z',
       updatedAt: '2026-11-04T09:00:00.000Z',
     },
     {
-      id: 'idea_5',
-      workspaceId: 'ws_osis_sma',
+      id: 'sample_idea_5',
+      workspaceId: workspace.id,
       periodId: 'prd_osis_2026',
       title: 'Podcast Mingguan "Suara Lorong" Bahas Tips Ujian & Kesehatan Mental',
       content:
@@ -507,34 +298,25 @@ export async function ensureSeedData(): Promise<void> {
       category: 'Solusi',
       bidangId: 'bdg_humas',
       proposalType: 'program',
-      estimatedBenefit: 'Siswa yang bingung soal jurusan kuliah atau stres tugas punya tempat bertanya yang terasa dekat.',
+      estimatedBenefit:
+        'Siswa yang bingung soal jurusan kuliah atau stres tugas punya tempat bertanya yang terasa dekat.',
       isAnonymous: false,
       showAuthorNameInPublic: true,
-      authorId: 'usr_salsa',
+      authorId: 'tamu_salsa',
       authorDisplayName: 'Salsaabila Putri',
       wantOralDiscussion: true,
       status: 'Dibahas',
       moderationStatus: 'disetujui',
       themeGroup: 'Kreativitas & Apresiasi Siswa',
-      votes: ['usr_rafli', 'usr_nadia'],
-      additions: [
-        {
-          id: 'add_5',
-          ideaId: 'idea_5',
-          authorId: 'usr_hendra',
-          authorDisplay: 'Hendra Wijaya, S.Pd',
-          isAnonymous: false,
-          content: 'Bagus sekali. Guru BK bisa dilibatkan sebagai narasumber bergiliran agar jawabannya tepat sasaran.',
-          createdAt: '2026-11-06T10:30:00.000Z',
-        },
-      ],
+      votes: ['tamu_owner', 'tamu_nadia'],
+      additions: [],
       comments: [],
       createdAt: '2026-11-05T11:20:00.000Z',
       updatedAt: '2026-11-07T08:00:00.000Z',
     },
     {
-      id: 'idea_6',
-      workspaceId: 'ws_osis_sma',
+      id: 'sample_idea_6',
+      workspaceId: workspace.id,
       periodId: 'prd_osis_2026',
       title: 'Bazar Seragam Layak Pakai & Buku Bekas Akhir Semester',
       content:
@@ -545,240 +327,24 @@ export async function ensureSeedData(): Promise<void> {
       estimatedBenefit: 'Membantu meringankan biaya perlengkapan siswa baru dengan cara yang bermartabat.',
       isAnonymous: false,
       showAuthorNameInPublic: true,
-      authorId: 'usr_bima',
+      authorId: 'tamu_bima',
       authorDisplayName: 'Bima Mahendra',
       wantOralDiscussion: false,
       status: 'Dikelompokkan',
       moderationStatus: 'disetujui',
       themeGroup: 'Kepedulian & Sosial',
-      votes: ['usr_rafli', 'usr_salsa', 'usr_nadia'],
+      votes: ['tamu_owner', 'tamu_salsa', 'tamu_nadia'],
       additions: [],
       comments: [],
       createdAt: '2026-11-09T14:00:00.000Z',
       updatedAt: '2026-11-10T10:00:00.000Z',
     },
-    {
-      id: 'idea_7',
-      workspaceId: 'ws_osis_sma',
-      periodId: 'prd_osis_2026',
-      title: 'Usul Penambahan Colokan Aman di Ruang Diskusi Kelompok',
-      content:
-        'Saat kerja kelompok membawa laptop, sering rebutan stopkontak di sudut kelas. Bisa ditambahkan terminal listrik berkabel rapi di meja tengah.',
-      category: 'Aspirasi Fasilitas',
-      bidangId: 'bdg_akademik',
-      proposalType: 'perbaikan',
-      estimatedBenefit: 'Mendukung kerja proyek P5 tanpa kabel melintang berbahaya.',
-      isAnonymous: true,
-      showAuthorNameInPublic: true,
-      authorId: null,
-      authorDisplayName: 'Anonim',
-      wantOralDiscussion: false,
-      status: 'Baru',
-      moderationStatus: 'menunggu', // Untuk contoh antrean moderasi!
-      themeGroup: 'Belum Dikelompokkan',
-      votes: [],
-      additions: [],
-      comments: [],
-      createdAt: '2026-11-15T09:40:00.000Z',
-      updatedAt: '2026-11-15T09:40:00.000Z',
-    },
-    {
-      id: 'idea_8',
-      workspaceId: 'ws_osis_sma',
-      periodId: 'prd_osis_2026',
-      title: 'Mengubah Jam Masuk Jadi Pukul 08.00 Pagi',
-      content:
-        'Supaya siswa tidak mengantuk di jam pertama, bagaimana kalau jam masuk dimundurkan ke pukul 08.00?',
-      category: 'Pendapat',
-      bidangId: 'bdg_disiplin',
-      proposalType: 'lainnya',
-      estimatedBenefit: 'Waktu istirahat siswa lebih cukup.',
-      isAnonymous: true,
-      showAuthorNameInPublic: true,
-      authorId: null,
-      authorDisplayName: 'Anonim',
-      wantOralDiscussion: false,
-      status: 'Ditunda',
-      statusReason: 'Kewenangan jam belajar mengikuti ketentuan Dinas Pendidikan Provinsi; akan disampaikan dalam forum orang tua & komite.',
-      moderationStatus: 'disetujui',
-      themeGroup: 'Kebijakan Sekolah',
-      votes: ['usr_bima'],
-      additions: [],
-      comments: [],
-      createdAt: '2026-08-22T08:15:00.000Z',
-      updatedAt: '2026-09-01T10:00:00.000Z',
-    },
-    {
-      id: 'idea_9',
-      workspaceId: 'ws_osis_sma',
-      periodId: 'prd_osis_2025', // Arsip periode sebelumnya!
-      title: 'Classmeeting Turnamen E-Sport & Catur Terbuka (Arsip)',
-      content:
-        'Mengadakan cabang catur cepat dan turnamen gim strategi agar siswa non-atlet lapangan tetap bisa ikut meramaikan classmeeting.',
-      category: 'Solusi',
-      bidangId: 'bdg_seni',
-      proposalType: 'acara',
-      estimatedBenefit: 'Partisipasi kelas meningkat 2x lipat dibanding tahun sebelumnya.',
-      isAnonymous: false,
-      showAuthorNameInPublic: true,
-      authorId: 'usr_nadia',
-      authorDisplayName: 'Nadia Kusuma',
-      wantOralDiscussion: false,
-      status: 'Dijadikan Program',
-      moderationStatus: 'disetujui',
-      themeGroup: 'Kreativitas & Apresiasi Siswa',
-      votes: ['usr_rafli', 'usr_salsa', 'usr_bima'],
-      additions: [],
-      comments: [],
-      createdAt: '2026-05-12T10:00:00.000Z',
-      updatedAt: '2026-06-15T10:00:00.000Z',
-    },
-    // Ide untuk Ruang Kelas XI-A
-    {
-      id: 'idea_k1',
-      workspaceId: 'ws_kelas_11a',
-      periodId: 'prd_kelas_2026',
-      title: 'Rotasi Piket Mingguan Berbasis Poin Tugas Bukan Hari Tetap',
-      content:
-        'Sering ada yang merasa hari Senin lebih berat karena sampah menumpuk, sementara hari Kamis ringan. Kalau sistemnya rotasi urutan tugas mingguan, beban jadi lebih adil.',
-      category: 'Usul Aturan',
-      bidangId: 'bdg_k_piket',
-      proposalType: 'perbaikan',
-      estimatedBenefit: 'Tidak ada lagi saling menyalahkan antar kelompok piket.',
-      isAnonymous: true,
-      showAuthorNameInPublic: true,
-      authorId: null,
-      authorDisplayName: 'Anonim',
-      wantOralDiscussion: true,
-      status: 'Dijadikan Program',
-      moderationStatus: 'disetujui',
-      themeGroup: 'Kenyamanan & Aturan Adil',
-      votes: ['usr_rafli', 'usr_nadia', 'usr_bima'],
-      linkedProgramId: 'prg_k1',
-      additions: [
-        {
-          id: 'add_k1',
-          ideaId: 'idea_k1',
-          authorId: 'usr_nadia',
-          authorDisplay: 'Nadia Kusuma',
-          isAnonymous: false,
-          content: 'Setuju! Aku bisa buatkan tabel papan piket magnetik biar gampang digeser tiap Senin pagi.',
-          createdAt: '2026-10-08T09:00:00.000Z',
-        },
-      ],
-      comments: [],
-      createdAt: '2026-10-06T08:00:00.000Z',
-      updatedAt: '2026-10-12T10:00:00.000Z',
-    },
-    {
-      id: 'idea_k2',
-      workspaceId: 'ws_kelas_11a',
-      periodId: 'prd_kelas_2026',
-      title: 'Belajar Bareng 45 Menit Sebelum Ulangan Matematika & Fisika',
-      content:
-        'Beberapa teman malu bertanya di kelas saat pelajaran berlangsung. Kalau ada sesi tutor sebaya santai pulang sekolah di kelas, kita bisa bahas soal bareng.',
-      category: 'Solusi',
-      bidangId: 'bdg_k_belajar',
-      proposalType: 'program',
-      estimatedBenefit: 'Nilai rata-rata kelas naik dan tidak ada yang tertinggal sendirian.',
-      isAnonymous: false,
-      showAuthorNameInPublic: true,
-      authorId: 'usr_bima',
-      authorDisplayName: 'Bima Mahendra',
-      wantOralDiscussion: true,
-      status: 'Dibahas',
-      moderationStatus: 'disetujui',
-      themeGroup: 'Akademik & Saling Bantu',
-      votes: ['usr_nadia', 'usr_rafli', 'usr_hendra'],
-      additions: [],
-      comments: [],
-      createdAt: '2026-11-01T10:20:00.000Z',
-      updatedAt: '2026-11-03T12:00:00.000Z',
-    },
-    {
-      id: 'idea_k3',
-      workspaceId: 'ws_kelas_11a',
-      periodId: 'prd_kelas_2026',
-      title: 'Laporan Kas Kelas Bulanan Ditempel di Mading Belakang',
-      content:
-        'Biar semua tahu uang kas dipakai buat beli spidol, tisu, atau dana sosial, catatannya ditempel tiap akhir bulan dengan bukti struk.',
-      category: 'Pendapat',
-      bidangId: 'bdg_k_kas',
-      proposalType: 'perbaikan',
-      estimatedBenefit: 'Kepercayaan dan ketertiban iuran kas kelas meningkat.',
-      isAnonymous: true,
-      showAuthorNameInPublic: true,
-      authorId: null,
-      authorDisplayName: 'Anonim',
-      wantOralDiscussion: false,
-      status: 'Disetujui',
-      moderationStatus: 'disetujui',
-      themeGroup: 'Transparansi Kas',
-      votes: ['usr_rafli', 'usr_nadia', 'usr_bima'],
-      additions: [],
-      comments: [],
-      createdAt: '2026-11-10T11:00:00.000Z',
-      updatedAt: '2026-11-11T08:00:00.000Z',
-    },
-  ];
-
-  // Simpan identitas penulis anonim di vault terpisah
-  const anonVault: AnonymousVaultEntry[] = [
-    {
-      ideaId: 'idea_1',
-      workspaceId: 'ws_osis_sma',
-      authorId: 'usr_nadia',
-      authorUsername: 'nadia_siswa',
-      createdAt: '2026-09-10T08:30:00.000Z',
-    },
-    {
-      ideaId: 'idea_3',
-      workspaceId: 'ws_osis_sma',
-      authorId: 'usr_bima',
-      authorUsername: 'bima_kelas',
-      createdAt: '2026-10-18T13:45:00.000Z',
-    },
-    {
-      ideaId: 'idea_4',
-      workspaceId: 'ws_osis_sma',
-      authorId: 'usr_nadia',
-      authorUsername: 'nadia_siswa',
-      createdAt: '2026-11-02T07:50:00.000Z',
-    },
-    {
-      ideaId: 'idea_7',
-      workspaceId: 'ws_osis_sma',
-      authorId: 'usr_bima',
-      authorUsername: 'bima_kelas',
-      createdAt: '2026-11-15T09:40:00.000Z',
-    },
-    {
-      ideaId: 'idea_8',
-      workspaceId: 'ws_osis_sma',
-      authorId: 'usr_bima',
-      authorUsername: 'bima_kelas',
-      createdAt: '2026-08-22T08:15:00.000Z',
-    },
-    {
-      ideaId: 'idea_k1',
-      workspaceId: 'ws_kelas_11a',
-      authorId: 'usr_bima',
-      authorUsername: 'bima_kelas',
-      createdAt: '2026-10-06T08:00:00.000Z',
-    },
-    {
-      ideaId: 'idea_k3',
-      workspaceId: 'ws_kelas_11a',
-      authorId: 'usr_nadia',
-      authorUsername: 'nadia_siswa',
-      createdAt: '2026-11-10T11:00:00.000Z',
-    },
   ];
 
   const programs: Program[] = [
     {
-      id: 'prg_1',
-      workspaceId: 'ws_osis_sma',
+      id: 'sample_prg_1',
+      workspaceId: workspace.id,
       periodId: 'prd_osis_2026',
       bidangId: 'bdg_akademik',
       name: 'Sudut Baca & Rak Tukar Buku Selasar',
@@ -796,66 +362,37 @@ export async function ensureSeedData(): Promise<void> {
       progressPercent: 75,
       indicators: [
         {
-          id: 'ind_1',
+          id: 'sample_ind_1',
           label: 'Koleksi buku donasi & tukar terkumpul',
           target: '60 judul buku layak baca',
           realization: '74 judul buku terkumpul',
           achieved: true,
         },
-        {
-          id: 'ind_2',
-          label: 'Pengunjung harian selasar baca',
-          target: 'Rata-rata 25 siswa/hari',
-          realization: '28 siswa/hari pada minggu ke-3',
-          achieved: true,
-        },
       ],
       tasks: [
         {
-          id: 'tsk_1',
+          id: 'sample_tsk_1',
           title: 'Koordinasi izin lokasi dengan Kepala Perpustakaan',
           picName: 'Larasati Dewi',
           dueDate: '2026-10-10',
           done: true,
         },
         {
-          id: 'tsk_2',
+          id: 'sample_tsk_2',
           title: 'Pengadaan 3 beanbag dan rak kayu lipat',
           picName: 'Rafli Pratama',
           dueDate: '2026-10-20',
           done: true,
         },
-        {
-          id: 'tsk_3',
-          title: 'Pengumpulan gelombang pertama buku tukar & cetak kupon',
-          picName: 'Nadia Kusuma',
-          dueDate: '2026-11-01',
-          done: true,
-        },
-        {
-          id: 'tsk_4',
-          title: 'Rekap daftar buku bulan November dan evaluasi kerapian rak',
-          picName: 'Larasati Dewi',
-          dueDate: '2026-11-12', // Sengaja dibuat lewat dari 17 Nov 2026 agar pengingat terlambat langsung terlihat!
-          done: false,
-        },
       ],
-      documentation: [
-        {
-          id: 'doc_1',
-          title: 'Foto Peresmian Rak Tukar Buku Pekan 1',
-          url: 'https://drive.google.com/contoh-dokumentasi-sudut-baca',
-          type: 'link',
-          addedAt: '2026-10-28T10:00:00.000Z',
-        },
-      ],
-      linkedIdeaIds: ['idea_1'],
+      documentation: [],
+      linkedIdeaIds: ['sample_idea_1'],
       createdAt: '2026-09-20T08:00:00.000Z',
       updatedAt: '2026-11-05T10:00:00.000Z',
     },
     {
-      id: 'prg_2',
-      workspaceId: 'ws_osis_sma',
+      id: 'sample_prg_2',
+      workspaceId: workspace.id,
       periodId: 'prd_osis_2026',
       bidangId: 'bdg_seni',
       name: 'Jumat Akustik & Panggung Ekspresi Tanpa Audisi',
@@ -871,252 +408,337 @@ export async function ensureSeedData(): Promise<void> {
       teamMembers: ['Salsaabila Putri', 'Fajar Nugroho'],
       status: 'Berjalan',
       progressPercent: 50,
-      indicators: [
-        {
-          id: 'ind_3',
-          label: 'Penampil baru yang belum pernah ikut lomba',
-          target: 'Minimal 4 penampil baru per bulan',
-          realization: '3 penampil baru di sesi ke-1',
-          achieved: false,
-        },
-      ],
-      tasks: [
-        {
-          id: 'tsk_5',
-          title: 'Peminjaman speaker portabel & 2 mikrofon ke sarpras',
-          picName: 'Salsaabila Putri',
-          dueDate: '2026-11-04',
-          done: true,
-        },
-        {
-          id: 'tsk_6',
-          title: 'Pelaksanaan Jumat Akustik Edisi #1',
-          picName: 'Salsaabila Putri',
-          dueDate: '2026-11-06',
-          done: true,
-        },
-        {
-          id: 'tsk_7',
-          title: 'Pembukaan pendaftaran penampil Edisi #2 (non-kompetitif)',
-          picName: 'Fajar Nugroho',
-          dueDate: '2026-11-19',
-          done: false,
-        },
-        {
-          id: 'tsk_8',
-          title: 'Pelaksanaan & pembagian kartu apresiasi penampil',
-          picName: 'Salsaabila Putri',
-          dueDate: '2026-11-27',
-          done: false,
-        },
-      ],
+      indicators: [],
+      tasks: [],
       documentation: [],
-      linkedIdeaIds: ['idea_2'],
+      linkedIdeaIds: ['sample_idea_2'],
       createdAt: '2026-10-12T08:00:00.000Z',
       updatedAt: '2026-11-08T10:00:00.000Z',
     },
+  ];
+
+  return { workspace, ideas, programs };
+}
+
+export async function seedWorkspaceSampleData(
+  workspace: Workspace,
+  currentUser: User
+): Promise<{ ideasAdded: number; programsAdded: number } | { error: string }> {
+  if (!db) {
+    return { error: 'Firebase belum dikonfigurasi.' };
+  }
+
+  const pickBidangId = (index: number) =>
+    workspace.bidangList[index % workspace.bidangList.length]?.id ||
+    workspace.bidangList[0]?.id ||
+    'bdg_umum';
+  const pickCat = (preferred: string) =>
+    workspace.categories.includes(preferred)
+      ? preferred
+      : workspace.categories[0] || 'Solusi';
+
+  const now = new Date();
+  const monthKey = now.toISOString().slice(0, 7);
+  const yesterday = new Date(now);
+  yesterday.setDate(yesterday.getDate() - 2);
+  const nextWeek = new Date(now);
+  nextWeek.setDate(nextWeek.getDate() + 10);
+
+  const authorDisplay = currentUser.displayName || currentUser.username;
+
+  const sampleIdeasSpec = [
     {
-      id: 'prg_3',
-      workspaceId: 'ws_osis_sma',
-      periodId: 'prd_osis_2026',
-      bidangId: 'bdg_lingkungan',
-      name: 'Gerakan Kebun Mini & Kompos Kantin',
-      background: 'Mengolah sisa organik kantin dan memperindah area belakang kelas X.',
-      objective: 'Menghasilkan kompos padat untuk tanaman pot sekolah.',
-      targetAudience: 'Tim Sekbid Lingkungan dan perwakilan kelas',
-      scheduleDate: '2026-10-01',
-      endDate: '2026-10-30',
-      budgetPlanned: 500000,
-      budgetRealized: 475000,
-      picName: 'Tiara Ayu',
-      teamMembers: ['Tiara Ayu', 'Bima Mahendra'],
-      status: 'Selesai',
-      progressPercent: 100,
-      indicators: [
-        {
-          id: 'ind_4',
-          label: 'Komposter aktif terpasang di belakang kantin',
-          target: '3 unit komposter aktif',
-          realization: '3 unit berfungsi baik',
-          achieved: true,
-        },
-      ],
-      tasks: [
-        {
-          id: 'tsk_9',
-          title: 'Pembelian ember komposter & EM4',
-          picName: 'Tiara Ayu',
-          dueDate: '2026-10-05',
-          done: true,
-        },
-        {
-          id: 'tsk_10',
-          title: 'Sosialisasi pemilahan sampah organik ke penjaga kantin',
-          picName: 'Bima Mahendra',
-          dueDate: '2026-10-12',
-          done: true,
-        },
-      ],
-      documentation: [
-        {
-          id: 'doc_2',
-          title: 'Catatan Panen Kompos Pertama',
-          url: 'https://drive.google.com/contoh-kompos-kantin',
-          type: 'link',
-          addedAt: '2026-10-30T14:00:00.000Z',
-        },
-      ],
-      linkedIdeaIds: [],
-      evaluation: {
-        whatWorked: 'Penjaga kantin sangat kooperatif memisahkan sisa sayur dan buah setiap sore.',
-        obstacles: 'Bau sempat muncul di minggu pertama karena kurang sekam kering.',
-        recommendations: 'Sediakan stok daun kering dari penyapu halaman di dekat komposter.',
-        satisfactionScore: 4,
-        evaluatedAt: '2026-10-31T09:00:00.000Z',
-      },
-      createdAt: '2026-09-25T08:00:00.000Z',
-      updatedAt: '2026-10-31T09:00:00.000Z',
+      id: generateId('idea'),
+      title: 'Sudut Baca Santai & Tukar Buku di Selasar',
+      body: 'Banyak anggota suka membaca tapi sungkan masuk ruang baca yang terlalu sunyi. Rak tukar buku santai di selasar bisa menghidupkan minat baca bersama.',
+      category: pickCat('Solusi'),
+      bidangId: pickBidangId(0),
+      type: 'program' as const,
+      estimatedBenefit: 'Meningkatkan minat baca dan memanfaatkan buku lama yang menumpuk.',
+      isAnonymous: true,
+      wantOralDiscussion: false,
+      status: 'Dijadikan Program' as const,
+      moderationStatus: 'disetujui' as const,
+      themeGroup: 'Literasi & Ruang Nyaman',
+      additionContent:
+        'Tambahan ide: sistem kupon "1 Buku Masuk = 1 Kupon Tukar" agar koleksi selalu berputar adil.',
+      commentContent:
+        'Catatan pendukung: lokasi selasar dekat lobi cukup teduh dan mudah diawasi piket mingguan.',
     },
     {
-      id: 'prg_k1',
-      workspaceId: 'ws_kelas_11a',
-      periodId: 'prd_kelas_2026',
-      bidangId: 'bdg_k_piket',
-      name: 'Papan Piket Magnetik & Rotasi Tugas Adil',
-      background: 'Mengatasi ketimpangan beban kebersihan kelas antar hari.',
-      objective: 'Semua siswa XI-A mendapat pembagian tugas kebersihan yang merata.',
-      targetAudience: '34 siswa kelas XI-A',
-      scheduleDate: '2026-10-14',
-      endDate: '2026-11-25',
-      budgetPlanned: 120000,
-      budgetRealized: 95000,
-      picName: 'Nadia Kusuma',
-      teamMembers: ['Nadia Kusuma', 'Rafli Pratama'],
+      id: generateId('idea'),
+      title: 'Panggung Ekspresi Santai Tanpa Audisi',
+      body: 'Membuat sesi singkat 20 menit setiap dua minggu saat istirahat untuk musik akustik, puisi, atau cerita ringan agar anggota pemalu berani mencoba tampil.',
+      category: pickCat('Solusi'),
+      bidangId: pickBidangId(1),
+      type: 'acara' as const,
+      estimatedBenefit: 'Memberi panggung ramah tanpa tekanan kompetisi.',
+      isAnonymous: false,
+      wantOralDiscussion: true,
+      status: 'Dibahas' as const,
+      moderationStatus: 'disetujui' as const,
+      themeGroup: 'Kreativitas & Kebersamaan',
+      additionContent:
+        'Bisa disediakan kotak kartu apresiasi agar penonton menulis pujian tulus untuk penampil.',
+      commentContent: null,
+    },
+    {
+      id: generateId('idea'),
+      title: 'Stasiun Isi Ulang Air Minum & Pengurangan Plastik',
+      body: 'Menyediakan galon isi ulang bersubsidi kas kelompok agar anggota lebih hemat sekaligus menekan sampah botol sekali pakai.',
+      category: pickCat('Aspirasi Fasilitas'),
+      bidangId: pickBidangId(2),
+      type: 'perbaikan' as const,
+      estimatedBenefit: 'Mengurangi sampah plastik hingga 40% dan menghemat uang saku harian.',
+      isAnonymous: true,
+      wantOralDiscussion: true,
+      status: 'Disetujui' as const,
+      moderationStatus: 'disetujui' as const,
+      themeGroup: 'Lingkungan & Fasilitas',
+      additionContent: null,
+      commentContent: null,
+    },
+    {
+      id: generateId('idea'),
+      title: 'Kotak Tanya Jawab Persiapan Ujian & Proyek Bersama',
+      body: 'Menambahkan sesi belajar sebaya 45 menit sepulang aktivitas agar teman yang malu bertanya di forum besar tetap mendapat bantuan.',
+      category: pickCat('Pertanyaan'),
+      bidangId: pickBidangId(0),
+      type: 'program' as const,
+      estimatedBenefit: 'Tidak ada anggota kelompok yang tertinggal sendirian.',
+      isAnonymous: true,
+      wantOralDiscussion: false,
+      status: 'Baru' as const,
+      moderationStatus: 'menunggu' as const,
+      themeGroup: 'Belum Dikelompokkan',
+      additionContent: null,
+      commentContent: null,
+    },
+  ];
+
+  const prg1Id = generateId('prg');
+  const prg2Id = generateId('prg');
+
+  try {
+    const batch = writeBatch(db);
+    const createdIso = now.toISOString();
+
+    sampleIdeasSpec.forEach((item, index) => {
+      const ideaRef = doc(db!, 'workspaces', workspace.id, 'ideas', item.id);
+      batch.set(ideaRef, {
+        title: item.title,
+        body: item.body,
+        content: item.body,
+        category: item.category,
+        divisionId: item.bidangId,
+        bidangId: item.bidangId,
+        type: item.type,
+        proposalType: item.type,
+        estimatedBenefit: item.estimatedBenefit,
+        isAnonymous: item.isAnonymous,
+        showAuthorNameInPublic: true,
+        authorUid: item.isAnonymous ? null : currentUser.id,
+        authorName: item.isAnonymous ? 'Anonim' : authorDisplay,
+        wantOralDiscussion: item.wantOralDiscussion,
+        status: item.status,
+        moderationStatus: item.moderationStatus,
+        themeGroup: item.themeGroup,
+        votes: item.moderationStatus === 'disetujui' ? [currentUser.id] : [],
+        periodId: workspace.activePeriodId,
+        ...(index === 0 ? { linkedProgramId: prg1Id } : {}),
+        createdAt: new Date(now.getTime() - (4 - index) * 86400000).toISOString(),
+        updatedAt: createdIso,
+      });
+
+      if (item.isAnonymous) {
+        batch.set(doc(db!, 'workspaces', workspace.id, 'private_authors', item.id), {
+          authorUid: currentUser.id,
+          authorName: authorDisplay,
+          authorEmail: currentUser.email,
+          createdAt: createdIso,
+        });
+      }
+
+      batch.set(doc(db!, 'users', currentUser.id, 'myIdeas', item.id), {
+        workspaceId: workspace.id,
+        ideaId: item.id,
+        isAnonymous: item.isAnonymous,
+        createdAt: createdIso,
+      });
+
+      if (item.additionContent) {
+        const devId = generateId('add');
+        batch.set(
+          doc(db!, 'workspaces', workspace.id, 'ideas', item.id, 'developments', devId),
+          {
+            ideaId: item.id,
+            authorId: currentUser.id,
+            authorDisplay,
+            isAnonymous: false,
+            content: item.additionContent,
+            createdAt: createdIso,
+          }
+        );
+      }
+
+      if (item.commentContent) {
+        const cmtId = generateId('cmt');
+        batch.set(
+          doc(db!, 'workspaces', workspace.id, 'ideas', item.id, 'comments', cmtId),
+          {
+            ideaId: item.id,
+            authorId: currentUser.id,
+            authorDisplay,
+            authorRole: 'admin',
+            isAdvisorNote: false,
+            content: item.commentContent,
+            moderationStatus: 'disetujui',
+            createdAt: createdIso,
+          }
+        );
+      }
+    });
+
+    const prg1Tasks = [
+      {
+        id: generateId('tsk'),
+        title: 'Koordinasi izin lokasi rak buku bersama pengelola tempat',
+        picName: authorDisplay,
+        dueDate: yesterday.toISOString().slice(0, 10),
+        done: true,
+      },
+      {
+        id: generateId('tsk'),
+        title: 'Pengumpulan gelombang pertama buku tukar & kartu kupon',
+        picName: authorDisplay,
+        dueDate: yesterday.toISOString().slice(0, 10),
+        done: false,
+      },
+    ];
+
+    batch.set(doc(db, 'workspaces', workspace.id, 'programs', prg1Id), {
+      workspaceId: workspace.id,
+      periodId: workspace.activePeriodId,
+      bidangId: pickBidangId(0),
+      name: 'Sudut Baca & Rak Tukar Buku Selasar',
+      background:
+        'Berawal dari aspirasi anggota yang ingin suasana membaca santai dan akses pertukaran buku.',
+      objective: 'Menghadirkan pojok baca dengan minimal 60 judul buku rotasi.',
+      targetAudience: `Seluruh ${workspace.terms.memberSingular}`,
+      scheduleDate: yesterday.toISOString().slice(0, 10),
+      endDate: nextWeek.toISOString().slice(0, 10),
+      budgetPlanned: 500000,
+      budgetRealized: 325000,
+      picName: authorDisplay,
+      teamMembers: [authorDisplay],
       status: 'Berjalan',
       progressPercent: 50,
       indicators: [
         {
-          id: 'ind_k1',
-          label: 'Tingkat ketepatan piket harian',
-          target: '90% hari sekolah berjalan rapi',
-          realization: '88% terlaksana di bulan Oktober',
+          id: generateId('ind'),
+          label: 'Judul buku layak baca terkumpul',
+          target: '60 judul buku',
+          realization: '45 judul terkumpul',
+          achieved: false,
+        },
+      ],
+      tasks: prg1Tasks,
+      documentation: [],
+      linkedIdeaIds: [sampleIdeasSpec[0].id],
+      createdAt: createdIso,
+      updatedAt: createdIso,
+    });
+
+    prg1Tasks.forEach((t, idx) => {
+      batch.set(doc(db!, 'workspaces', workspace.id, 'programs', prg1Id, 'tasks', t.id), {
+        ...t,
+        order: idx,
+      });
+    });
+
+    const prg2Tasks = [
+      {
+        id: generateId('tsk'),
+        title: 'Penyiapan daftar lagu/penampil tanpa audisi',
+        picName: authorDisplay,
+        dueDate: nextWeek.toISOString().slice(0, 10),
+        done: true,
+      },
+    ];
+
+    batch.set(doc(db, 'workspaces', workspace.id, 'programs', prg2Id), {
+      workspaceId: workspace.id,
+      periodId: workspace.activePeriodId,
+      bidangId: pickBidangId(1),
+      name: 'Panggung Ekspresi & Apresiasi Anggota',
+      background: 'Memberikan wadah tampil yang aman dan ramah bagi anggota pemalu.',
+      objective: 'Menyelenggarakan sesi ekspresi santai dua minggu sekali.',
+      targetAudience: `Seluruh ${workspace.terms.memberSingular}`,
+      scheduleDate: yesterday.toISOString().slice(0, 10),
+      endDate: nextWeek.toISOString().slice(0, 10),
+      budgetPlanned: 300000,
+      budgetRealized: 280000,
+      picName: authorDisplay,
+      teamMembers: [authorDisplay],
+      status: 'Selesai',
+      progressPercent: 100,
+      indicators: [
+        {
+          id: generateId('ind'),
+          label: 'Penampil baru yang ikut berpartisipasi',
+          target: 'Minimal 4 penampil baru',
+          realization: '5 penampil baru tampil perdana',
           achieved: true,
         },
       ],
-      tasks: [
-        {
-          id: 'tsk_k1',
-          title: 'Beli papan magnet mini dan kartu nama kelompok',
-          picName: 'Rafli Pratama',
-          dueDate: '2026-10-16',
-          done: true,
-        },
-        {
-          id: 'tsk_k2',
-          title: 'Evaluasi kepuasan rotasi bersama wali kelas',
-          picName: 'Nadia Kusuma',
-          dueDate: '2026-11-21',
-          done: false,
-        },
-      ],
+      tasks: prg2Tasks,
       documentation: [],
-      linkedIdeaIds: ['idea_k1'],
-      createdAt: '2026-10-13T08:00:00.000Z',
-      updatedAt: '2026-10-20T09:00:00.000Z',
-    },
-  ];
+      linkedIdeaIds: [sampleIdeasSpec[1].id],
+      evaluation: {
+        whatWorked: 'Suasana penonton sangat suportif dan kotak apresiasi penuh pujian tulus.',
+        obstacles: 'Mikrofon cadangan perlu disiapkan lebih awal.',
+        recommendations: 'Buka pendaftaran penampil minimal H-5.',
+        satisfactionScore: 5,
+        evaluatedAt: createdIso,
+      },
+      createdAt: createdIso,
+      updatedAt: createdIso,
+    });
 
-  const reflections: ReflectionEntry[] = [
-    {
-      id: 'ref_1',
-      workspaceId: 'ws_osis_sma',
-      userId: 'usr_nadia',
-      ideaId: 'idea_1',
-      comfortScore: 5,
-      safetyScore: 5,
-      createdAt: '2026-09-10T08:32:00.000Z',
-    },
-    {
-      id: 'ref_2',
-      workspaceId: 'ws_osis_sma',
-      userId: 'usr_nadia',
-      ideaId: 'idea_2',
-      comfortScore: 4,
-      safetyScore: 5,
-      createdAt: '2026-10-02T09:02:00.000Z',
-    },
-    {
-      id: 'ref_3',
-      workspaceId: 'ws_osis_sma',
-      userId: 'usr_nadia',
-      ideaId: 'idea_4',
-      comfortScore: 5,
-      safetyScore: 5,
-      createdAt: '2026-11-02T07:52:00.000Z',
-    },
-  ];
+    prg2Tasks.forEach((t, idx) => {
+      batch.set(doc(db!, 'workspaces', workspace.id, 'programs', prg2Id, 'tasks', t.id), {
+        ...t,
+        order: idx,
+      });
+    });
 
-  const reports: ViolationReport[] = [
-    {
-      id: 'rpt_1',
-      workspaceId: 'ws_osis_sma',
-      ideaId: 'idea_8',
-      reportedByUserId: 'usr_salsa',
-      reportedByName: 'Salsaabila Putri',
-      reason: 'Perlu konfirmasi apakah usulan ini serius atau bercanda agar bisa ditindaklanjuti di rapat.',
-      status: 'terbuka',
-      createdAt: '2026-08-25T10:00:00.000Z',
-    },
-  ];
+    batch.set(
+      doc(db, 'workspaces', workspace.id, 'programs', prg2Id, 'evaluations', 'latest'),
+      {
+        whatWorked: 'Suasana penonton sangat suportif dan kotak apresiasi penuh pujian tulus.',
+        obstacles: 'Mikrofon cadangan perlu disiapkan lebih awal.',
+        recommendations: 'Buka pendaftaran penampil minimal H-5.',
+        satisfactionScore: 5,
+        evaluatedAt: createdIso,
+      }
+    );
 
-  const notifications: AppNotification[] = [
-    {
-      id: 'ntf_1',
-      workspaceId: 'ws_osis_sma',
-      userId: 'usr_nadia',
-      title: 'Idemu dijadikan Proker!',
-      message: 'Ide "Jumat Akustik & Panggung Ekspresi Siswa Pemalu" resmi dijalankan oleh Sekbid Seni.',
-      type: 'success',
-      linkTab: 'detail',
-      linkId: 'idea_2',
-      read: false,
-      createdAt: '2026-11-10T09:00:00.000Z',
-    },
-    {
-      id: 'ntf_2',
-      workspaceId: 'ws_osis_sma',
-      userId: 'usr_rafli',
-      title: '1 Ide Menunggu Moderasi',
-      message: 'Ada ide baru bertajuk "Usul Penambahan Colokan Aman" di antrean moderasi.',
-      type: 'info',
-      linkTab: 'moderasi',
-      read: false,
-      createdAt: '2026-11-15T09:42:00.000Z',
-    },
-  ];
-
-  const monthlyNotes: MonthlyMonevNote[] = [
-    {
-      id: 'mnote_1',
-      workspaceId: 'ws_osis_sma',
-      monthKey: '2026-10',
+    batch.set(doc(db, 'workspaces', workspace.id, 'monthlyNotes', monthKey), {
+      id: monthKey,
+      workspaceId: workspace.id,
+      monthKey,
       evaluationSummary:
-        'Partisipasi ide di bulan Oktober naik signifikan terutama setelah mode anonim disosialisasikan di upacara Senin. Program Kompos Kantin selesai tepat waktu dengan serapan anggaran 95%.',
+        'Partisipasi kartu ide meningkat setelah pengenalan mode anonim dan tambahan ide tanpa kritik.',
       followUpPlan:
-        'Mempercepat koordinasi Sekbid Akademik untuk rak buku dan menyiapkan jadwal rapat pleno pembahasan Stasiun Isi Ulang Air Minum.',
-      updatedBy: 'Rafli Pratama',
-      updatedAt: '2026-11-01T15:00:00.000Z',
-    },
-  ];
+        'Menindaklanjuti ide fasilitas pada rapat berikutnya dan mempercepat penyelesaian checklist tugas.',
+      updatedBy: authorDisplay,
+      updatedAt: createdIso,
+    });
 
-  writeStorage(STORAGE_KEYS.USERS, users);
-  writeStorage(STORAGE_KEYS.WORKSPACES, [wsOsis, wsKelas]);
-  writeStorage(STORAGE_KEYS.IDEAS, ideas);
-  writeStorage(STORAGE_KEYS.ANON_VAULT, anonVault);
-  writeStorage(STORAGE_KEYS.PROGRAMS, programs);
-  writeStorage(STORAGE_KEYS.REFLECTIONS, reflections);
-  writeStorage(STORAGE_KEYS.REPORTS, reports);
-  writeStorage(STORAGE_KEYS.NOTIFICATIONS, notifications);
-  writeStorage(STORAGE_KEYS.MONTHLY_NOTES, monthlyNotes);
-  writeStorage(STORAGE_KEYS.SEEDED, true);
+    await batch.commit();
+    return { ideasAdded: sampleIdeasSpec.length, programsAdded: 2 };
+  } catch (err) {
+    logFirestoreError(err, OperationType.WRITE, `workspaces/${workspace.id}/seed`);
+    return { error: translateFirebaseError(err, 'Gagal mengisi data contoh ke Firestore.') };
+  }
 }
