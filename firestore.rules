@@ -68,7 +68,8 @@ service cloud.firestore {
 
       // Anggota ruang
       match /members/{uid} {
-        allow read: if isMember(workspaceId);
+        allow get: if isMember(workspaceId) || isOwnerUid(uid);
+        allow list: if isMember(workspaceId);
         allow create: if isSignedIn() && (
           (isOwnerUid(uid) && request.resource.data.role == 'admin' && isCreatorAfter(workspaceId))
           || (isOwnerUid(uid) && request.resource.data.role == 'anggota' && exists(/databases/$(database)/documents/workspaces/$(workspaceId)))

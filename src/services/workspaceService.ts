@@ -588,6 +588,10 @@ export async function createWorkspace(params: {
 
       tx.set(codeRef, {
         workspaceId: wsId,
+        name: cleanName,
+        description: cleanDesc,
+        template: template.id,
+        joinCode: chosenCode,
         createdAt: nowIso,
       });
 
@@ -684,7 +688,8 @@ export async function joinWorkspaceByCode(params: {
       return { error: 'Kode tidak ditemukan' };
     }
 
-    const workspaceId = String(codeSnap.data().workspaceId || '');
+    const codeData = codeSnap.data();
+    const workspaceId = String(codeData.workspaceId || '');
     if (!workspaceId) {
       return { error: 'Kode tidak ditemukan' };
     }
@@ -711,18 +716,22 @@ export async function joinWorkspaceByCode(params: {
     }
 
     const ws = await fetchWorkspaceFull(workspaceId);
-    if (!ws) {
-      return { error: 'Kode tidak ditemukan' };
-    }
+    const wsName = ws?.name || String(codeData.name || 'Ruang Kelompok');
+    const wsDesc = ws?.description || String(codeData.description || '');
+    const wsJoinCode = ws?.joinCode || String(codeData.joinCode || cleanCode);
 
     await setDoc(doc(db, 'users', params.user.id, 'workspaces', workspaceId), {
       workspaceId,
-      name: ws.name,
-      description: ws.description,
-      joinCode: ws.joinCode,
+      name: wsName,
+      description: wsDesc,
+      joinCode: wsJoinCode,
       role: memberRole,
       joinedAt,
     });
+
+    if (!ws) {
+      return { error: 'Ruang tidak ditemukan atau gagal memuat detail ruang.' };
+    }
 
     return { workspace: ws };
   } catch (err) {
@@ -760,11 +769,16 @@ export async function updateWorkspaceJoinCode(
         throw new Error('DUPLICATE_CODE');
       }
 
+      const wsData = wsSnap.data();
       if (oldCode) {
         tx.delete(doc(db!, 'joinCodes', oldCode));
       }
       tx.set(newCodeRef, {
         workspaceId,
+        name: String(wsData.name || ''),
+        description: String(wsData.description || ''),
+        template: String(wsData.template || wsData.templateId || 'kosong'),
+        joinCode: cleanNew,
         updatedAt: new Date().toISOString(),
       });
       tx.update(wsRef, { joinCode: cleanNew });
